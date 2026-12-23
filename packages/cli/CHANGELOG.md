@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1](https://github.com/chemodun/X4CodeSense/compare/x4-script-check@v1.2.0...x4-script-check@v1.2.1) (2026-12-23)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * x4-script-core bumped from 0.12.0 to 0.13.0
+
 ## [1.2.0](https://github.com/chemodun/X4CodeSense/compare/x4-script-check@v1.1.0...x4-script-check@v1.2.0) (2026-10-24)
 
 

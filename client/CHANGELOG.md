@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.0](https://github.com/chemodun/X4CodeSense/compare/x4codesense@v1.2.0...x4codesense@v1.3.0) (2026-12-23)
+
+
+### Features
+
+* **mcp:** read less, refuse unknown arguments, shorter answers ([26d3fce](https://github.com/chemodun/X4CodeSense/commit/26d3fcef109b02c68eae3d0c99e81d1313d04aa8))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * x4-script-core bumped from 0.12.0 to 0.13.0
+
 ## [1.2.0](https://github.com/chemodun/X4CodeSense/compare/x4codesense@v1.1.0...x4codesense@v1.2.0) (2026-10-24)
 
 
