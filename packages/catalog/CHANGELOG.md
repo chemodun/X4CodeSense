@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/chemodun/X4CodeSense/compare/x4-catalog@v0.2.0...x4-catalog@v0.3.0) (2026-12-23)
+
+
+### Features
+
+* **catalog:** files a later catalog removes are no entries ([ffa6fa1](https://github.com/chemodun/X4CodeSense/commit/ffa6fa196dbaf07f99ab4199059ac693cc78ef24))
+
 ## [0.2.0](https://github.com/chemodun/X4CodeSense/compare/x4-catalog@v0.1.1...x4-catalog@v0.2.0) (2026-10-06)
 
 
