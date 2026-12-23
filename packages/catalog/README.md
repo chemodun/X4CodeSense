@@ -15,14 +15,14 @@ console.log(boron.entry('md/story_boron.xml')?.size);
 
 ## The format
 
-A `.cat` file is text, one line per file: `path size time md5`, the time in seconds since 1970, the MD5 in hex. The path may hold spaces, so a line is read from the right. The bytes of the files are in the `.dat` file of the same name, back to back in the order of the lines. `*_sig.cat` and `*_sig.dat` hold signatures. The game opens its catalogs in the order of their names, and for a path listed by several, the later one wins.
+A `.cat` file is text, one line per file: `path size time md5`, the time in seconds since 1970, the MD5 in hex. The path may hold spaces, so a line is read from the right. The bytes of the files are in the `.dat` file of the same name, back to back in the order of the lines. `*_sig.cat` and `*_sig.dat` hold signatures. The game opens its catalogs in the order of their names, and for a path listed by several, the later one wins. A line with size `0` and an MD5 of zeros only removes the file; an empty file has the MD5 of no bytes.
 
 - The game: `01.cat`, `02.cat`, … in its folder, see `gameCatalogs(folder)`.
 - An extension's own files: `ext_01.cat`, `ext_02.cat`, … in its folder, paths relative to it, see `extensionCatalogs(folder)`.
 
 ## Reading
 
-`Catalogs.open(catalogFiles, { keep })` opens the given `.cat` files in load order. A catalog without its `.dat` is skipped. Lines that are no entry are listed in `problems` and skipped.
+`Catalogs.open(catalogFiles, { keep })` opens the given `.cat` files in load order. A catalog without its `.dat` is skipped. Lines that are no entry are listed in `problems` and skipped. A file that a later catalog removes is no entry: `has`, `list` and `entries` leave it out, and `removals` gives the lines that remove files.
 
 `keep` limits the entries kept in memory. The others still count for the offsets. The game's catalogs list over 460,000 files, mostly voice and assets: keeping all of them takes about 85 MB, and keeping a few folders takes well under 1 MB.
 

@@ -82,6 +82,9 @@ function decimalIn(bytes: Buffer, start: number, end: number): number {
   return value;
 }
 
+/** The MD5 of a line that removes its file: the size is 0 as well. An empty file has the MD5 of no bytes instead. */
+const NO_MD5 = '0'.repeat(MD5_LENGTH);
+
 function isHexIn(bytes: Buffer, start: number, end: number): boolean {
   for (let index = start; index < end; index++) {
     const code = bytes[index] | 0x20;
@@ -93,11 +96,13 @@ function isHexIn(bytes: Buffer, start: number, end: number): boolean {
 }
 
 /**
- * Catalogs opened in load order: for a path listed by several, the later catalog wins, as in the game.
+ * Catalogs opened in load order: for a path listed by several, the later catalog wins, as in the game,
+ * and a later catalog can remove a file of an earlier one.
  * Nothing is extracted: a file's bytes are read from its `.dat` when asked for.
  */
 export class Catalogs {
   private readonly byKey = new Map<string, CatalogEntry>();
+  private readonly removedByKey = new Map<string, CatalogEntry>();
   private folderIndex: Map<string, FolderNames> | undefined;
   private readonly opened: string[] = [];
   private readonly skipped: CatalogProblem[] = [];
@@ -126,6 +131,14 @@ export class Catalogs {
   /** The lines that are no entry. */
   get problems(): readonly CatalogProblem[] {
     return this.skipped;
+  }
+
+  /**
+   * The lines that remove a file (size 0, an MD5 of zeros only) and that no later line lists again; a removed file
+   * is no entry. A catalog may remove a file no catalog lists. `keep` limits these lines as it does the entries.
+   */
+  get removals(): readonly CatalogEntry[] {
+    return [...this.removedByKey.values()];
   }
 
   /** The number of entries kept. */
@@ -237,7 +250,15 @@ export class Catalogs {
           const file = bytes.toString('utf8', lineStart, nameSpace);
           if (!keep || keep(file)) {
             // A later catalog wins, and so does a later line of the same catalog.
-            this.byKey.set(catalogKey(file), { path: file, size, time, md5: bytes.toString('latin1', md5Start, end).toLowerCase(), catalog, data, offset });
+            const key = catalogKey(file);
+            const entry: CatalogEntry = { path: file, size, time, md5: bytes.toString('latin1', md5Start, end).toLowerCase(), catalog, data, offset };
+            if (size === 0 && entry.md5 === NO_MD5) {
+              this.byKey.delete(key);
+              this.removedByKey.set(key, entry);
+            } else {
+              this.byKey.set(key, entry);
+              this.removedByKey.delete(key);
+            }
           }
           offset += size;
         } else if (bytes.toString('latin1', lineStart, end).trim() !== '') {

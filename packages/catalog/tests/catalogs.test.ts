@@ -129,6 +129,55 @@ describe('catalogs in load order', () => {
   });
 });
 
+describe('files a catalog removes', () => {
+  const nothing = '0'.repeat(32);
+  const at = folder();
+  writeCatalog(path.join(at, '01.cat'), [
+    { path: 'md/kept.xml', data: 'kept' },
+    { path: 'md/gone.xml', data: 'gone' },
+    { path: 'md/back.xml', data: 'old' },
+    { path: 'sfx/only.wav', data: 'sound' },
+    { path: 'md/empty.xml', data: '' },
+  ]);
+  writeFileSync(path.join(at, '02.cat'), ['MD/Gone.xml', 'md/back.xml', 'sfx/only.wav', 'md/never.xml'].map((file) => `${file} 0 0 ${nothing}\n`).join(''));
+  writeFileSync(path.join(at, '02.dat'), '');
+  writeCatalog(path.join(at, '03.cat'), [{ path: 'md/back.xml', data: 'new' }]);
+  const catalogs = Catalogs.open(gameCatalogs(at));
+
+  it('has no entry for a file a later catalog removes', () => {
+    expect(catalogs.has('md/gone.xml')).toBe(false);
+    expect(catalogs.entry('md/gone.xml')).toBeUndefined();
+    expect(catalogs.read('md/gone.xml')).toBeUndefined();
+    expect(catalogs.verify('md/gone.xml')).toBe(false);
+    expect(catalogs.list('md').files).toEqual(['back.xml', 'empty.xml', 'kept.xml']);
+    expect(catalogs.size).toBe(3);
+  });
+
+  it('has no folder whose files are all removed', () => {
+    expect(catalogs.isFolder('sfx')).toBe(false);
+    expect(catalogs.list('').folders).toEqual(['md']);
+  });
+
+  it('has a file again that a still later catalog lists', () => {
+    expect(catalogs.readText('md/back.xml')).toBe('new');
+  });
+
+  it('keeps an empty file', () => {
+    expect(catalogs.readText('md/empty.xml')).toBe('');
+  });
+
+  it('gives the lines that remove files, also of a file no catalog lists', () => {
+    expect(catalogs.removals.map((entry) => entry.path)).toEqual(['MD/Gone.xml', 'sfx/only.wav', 'md/never.xml']);
+    expect(catalogs.removals[0]).toMatchObject({ size: 0, catalog: path.join(at, '02.cat') });
+    expect(catalogs.problems).toEqual([]);
+  });
+
+  it('leaves out the removals that are not kept', () => {
+    const kept = Catalogs.open(gameCatalogs(at), { keep: (file) => /^md\//i.test(file) });
+    expect(kept.removals.map((entry) => entry.path)).toEqual(['MD/Gone.xml', 'md/never.xml']);
+  });
+});
+
 describe('what is kept and what is skipped', () => {
   it('keeps only the entries asked for and still counts the others for the offsets', () => {
     const at = folder();
