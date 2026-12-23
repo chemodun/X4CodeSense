@@ -139,7 +139,7 @@ The extension offers an MCP server to the editor's AI agents, such as Copilot's 
 - **expression_type** - what `player.ship.sector` yields, step by step, and the properties of the result; or a datatype's properties;
 - **find**, **definition**, **references** - scripts, cues, libraries and interrupt handlers of the game, its DLCs and the extensions;
 - **hover** - what the editor's hover shows at a place of a script: an element's documentation, a property's type, a variable's type and where it is set, a cue's place, a text;
-- **text** - a `{page, id}` text as the game shows it, a page's texts, or the texts holding some words;
+- **text** - a `{page, id}` text as the game shows it, several of a page, or the texts holding some words;
 - **status** - what was read.
 
 It reads the extensions' files again as the agent changes them. `x4CodeSense.mcpServer.enabled` turns it off.
@@ -344,6 +344,19 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](https:
 - Members of the [x4_modding Discord channel](https://discord.com/channels/337098290917146624/502057640877228042) for answers, support and ideas.
 
 ## 🛠 Changelog
+
+### [1.3.0] - unreleased
+
+- Added
+  - The MCP server's `text` takes a list of ids, and searches one page when `page` is given with `search`.
+  - The MCP server takes the argument names agents often guess, such as `file` for `paths` of `check`, `element` for `name` of `describe_element` or `query` for `search` of `text`; any other it does not know is an error that lists the tool's arguments. Until now such a name was sometimes ignored, and the answer was to another question.
+  - The MCP server follows changes in extensions that are links to a folder elsewhere.
+- Changed
+  - The MCP server reads the game on the first call that needs it, not when an agent's session starts, and of the game's texts only English and the language set, another when a call asks for it: with an installed game about half the time and less than half the memory. `X4CodeSense: Start MCP Server` still reads it at once.
+  - After a change in the extension folders, the MCP server reads the changed script or text file again, not every folder: agents that write a file under another name and rename it had each next call wait for that, as did Lua files, builds and `.git`. An extension added, or a `content.xml` with another id or dependency, no longer reads the game again.
+  - The MCP server's `hover`, `definition` and `references` on the same file again, and further searches of texts and names, answer from what the call before worked out.
+  - For an element name the schema does not know, the MCP server's `describe_element` names first those closest in spelling, then those that share its rarer words: `write_incoming_message` for `send_incoming_message`.
+  - Shorter answers of the MCP server: `describe_element` gives a line for each attribute and at most 60 children, `find` 25 names, as `names`, with a note when there are more, `text` only the texts when it lists several.
 
 ### [1.2.0] - 2026-10-24
 

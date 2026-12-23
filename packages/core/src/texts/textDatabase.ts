@@ -46,6 +46,17 @@ interface TextFile {
   language: string;
   changes: TextChange[];
   problems: string[];
+  /** For a file not read yet, which keeps its place in the order: reads its text, throws when it cannot be read. */
+  unread?: () => string;
+  /** The path of a file not read yet. */
+  file?: string;
+}
+
+/** A text as the game shows it, in lower case, for searches. */
+interface ShownText {
+  page: number;
+  id: number;
+  shown: string;
 }
 
 /** A patch target: the language, one of its pages, or a text of a page; `node` when the patch addresses its text or an attribute. */
@@ -322,17 +333,30 @@ export interface TextLoadOptions {
   extensionFolders?: readonly string[];
   /** Only these languages, besides `0001.xml`; all when absent. */
   languages?: ReadonlySet<string>;
+  /**
+   * Of the game's own files and its DLCs', read only those of these languages now, besides `0001.xml`; those
+   * of the others when `TextDatabase.readLanguage` asks. The game has every text in every language, so no
+   * text is missing meanwhile, while an extension may have one in a single language: its files are all read.
+   */
+  gameLanguages?: ReadonlySet<string>;
+  /** The texts of an earlier load of the same game folder: what they hold of the game's and its DLCs' files is not read again. */
+  previousTexts?: TextDatabase;
   /** Where the files are read from; the disk when absent. */
   files?: FileSource;
 }
 
-/** The `t` folders of the game and of its and the given extensions, in the order the game loads them. */
-export function textFolders(gameFolder: string | undefined, extensionFolders: readonly string[] = [], files: FileSource = diskFiles): string[] {
-  const candidates = gameFolder ? [path.join(gameFolder, 't')] : [];
+/** The `t` folders of the game and of its and the given extensions, in the order the game loads them; `game` for the game's own and its DLCs'. */
+function foundTextFolders(gameFolder: string | undefined, extensionFolders: readonly string[], files: FileSource): { folder: string; game: boolean }[] {
+  const candidates = gameFolder ? [{ folder: path.join(gameFolder, 't'), game: true }] : [];
   // An installed mod the extensions need gives its texts only when its names are wanted.
   const extensions = findExtensions(gameFolder, extensionFolders, files).filter((extension) => !extension.installed || files.installedMods?.names);
-  candidates.push(...extensions.map((extension) => path.join(extension.folder, 't')));
-  return candidates.filter((folder) => files.isDirectory(folder));
+  candidates.push(...extensions.map((extension) => ({ folder: path.join(extension.folder, 't'), game: extension.bundled })));
+  return candidates.filter(({ folder }) => files.isDirectory(folder));
+}
+
+/** The `t` folders of the game and of its and the given extensions, in the order the game loads them. */
+export function textFolders(gameFolder: string | undefined, extensionFolders: readonly string[] = [], files: FileSource = diskFiles): string[] {
+  return foundTextFolders(gameFolder, extensionFolders, files).map(({ folder }) => folder);
 }
 
 /** Texts of every language, with lookups by page and id, built by applying the files in reading order. */
@@ -344,6 +368,9 @@ export class TextDatabase {
   private readonly files = new Map<string, TextFile>();
   private byPage: Map<number, Map<number, GameText[]>> | undefined;
   private pagesById: Map<number, TextPage> | undefined;
+  /** The texts as shown in the language last searched, until any file changes. */
+  private shown: { language: string; texts: ShownText[] } | undefined;
+  private changes = 0;
 
   /**
    * Adds a file after the others, or replaces a file where it was read; `language` defaults to the one
@@ -354,30 +381,75 @@ export class TextDatabase {
       return false;
     }
     this.files.set(fileKey(file), new TextFileReader(file, text, language).read());
-    this.byPage = undefined;
-    this.pagesById = undefined;
+    this.changed();
     return true;
+  }
+
+  /** Adds a file after the others without reading it, until `readLanguage` asks for its language. */
+  leaveFile(file: string, language: string, read: () => string): void {
+    this.files.set(fileKey(file), { language, changes: [], problems: [], unread: read, file });
+  }
+
+  /** Adds a file after the others as another database holds it, read or not yet; returns false when that one does not know it. */
+  takeFile(file: string, from: TextDatabase): boolean {
+    const known = from.files.get(fileKey(file));
+    if (!known) {
+      return false;
+    }
+    this.files.set(fileKey(file), known);
+    this.changed();
+    return true;
+  }
+
+  /** Reads the files of a language left out so far; returns true when there were any. One that cannot be read is left out for good. */
+  readLanguage(language: string): boolean {
+    const unread = [...this.files].filter(([, known]) => known.unread && known.language === language);
+    for (const [key, { file, unread: read }] of unread) {
+      try {
+        // Under its key it keeps its place: within a language, what is read later wins.
+        this.files.set(key, new TextFileReader(file ?? key, read?.() ?? '', language).read());
+      } catch {
+        this.files.delete(key);
+      }
+    }
+    if (unread.length > 0) {
+      this.changed();
+    }
+    return unread.length > 0;
   }
 
   removeFile(file: string): void {
     if (this.files.delete(fileKey(file))) {
-      this.byPage = undefined;
-      this.pagesById = undefined;
+      this.changed();
     }
+  }
+
+  private changed(): void {
+    this.byPage = undefined;
+    this.pagesById = undefined;
+    this.shown = undefined;
+    this.changes++;
+  }
+
+  /** Grows with each file read or forgotten: what was worked out from the texts at another version may be out of date. */
+  get version(): number {
+    return this.changes;
   }
 
   /** True when the file was read into the database. */
   hasFile(file: string): boolean {
-    return this.files.has(fileKey(file));
+    const known = this.files.get(fileKey(file));
+    return known !== undefined && !known.unread;
   }
 
+  /** The number of files read. */
   get fileCount(): number {
-    return this.files.size;
+    return this.fileKeys().length;
   }
 
   /** The files read, each as the key it is kept under: its resolved path in lower case. */
   fileKeys(): string[] {
-    return [...this.files.keys()];
+    return [...this.files].filter(([, known]) => !known.unread).map(([key]) => key);
   }
 
   /** Patch operations that were not applied, with file and line. */
@@ -475,6 +547,32 @@ export class TextDatabase {
     return texts[texts.length - 1];
   }
 
+  /**
+   * The texts that contain all the words as the game shows them in a language, without regard to case, by
+   * page and id; of one page when given. The texts as shown are kept for the next search in the language.
+   */
+  search(words: readonly string[], language: string, page?: number): { page: number; id: number }[] {
+    const wanted = words.map((word) => word.toLowerCase());
+    if (wanted.length === 0) {
+      return [];
+    }
+    if (this.shown?.language !== language) {
+      const texts: ShownText[] = [];
+      for (const { id: textPage } of this.pages()) {
+        for (const id of this.ids(textPage)) {
+          const picked = this.pick(textPage, id, language);
+          if (picked) {
+            texts.push({ page: textPage, id, shown: this.display(picked.text, picked.language).toLowerCase() });
+          }
+        }
+      }
+      this.shown = { language, texts };
+    }
+    return this.shown.texts
+      .filter((text) => (page === undefined || text.page === page) && wanted.every((word) => text.shown.includes(word)))
+      .map((text) => ({ page: text.page, id: text.id }));
+  }
+
   /** How the game shows a text: references resolved in the same language, comments hidden, escapes applied. */
   display(text: string, language: string, depth = 0): string {
     let shown = '';
@@ -558,15 +656,23 @@ export function loadTexts(gameFolder: string | undefined, options: TextLoadOptio
   if (gameFolder) {
     readLanguageNames(gameFolder, files, database.languageNames);
   }
-  for (const folder of textFolders(gameFolder, options.extensionFolders, files)) {
+  for (const { folder, game } of foundTextFolders(gameFolder, options.extensionFolders ?? [], files)) {
     database.folders.push(folder);
     for (const name of fileNames(files, folder).sort()) {
       const language = languageOfTextFile(name);
       if (language === undefined || (options.languages && language !== '*' && !options.languages.has(language))) {
         continue;
       }
+      const file = path.join(folder, name);
+      if (game && options.previousTexts && database.takeFile(file, options.previousTexts)) {
+        continue;
+      }
+      if (game && options.gameLanguages && language !== '*' && !options.gameLanguages.has(language)) {
+        database.leaveFile(file, language, () => files.readText(file));
+        continue;
+      }
       try {
-        database.setFile(path.join(folder, name), files.readText(path.join(folder, name)), language);
+        database.setFile(file, files.readText(file), language);
       } catch {
         // A file that cannot be read is left out.
       }

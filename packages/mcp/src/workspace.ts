@@ -3,12 +3,17 @@
  * up to date with the extensions' files on disk, which an agent changes between its calls: watchers of
  * the extension folders name the files changed, and a call first reads those again.
  */
-import { statSync, watch, type FSWatcher } from 'node:fs';
+import { realpathSync, statSync, watch, type FSWatcher } from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { TextDocument } from 'vscode-languageserver-textdocument';
 import {
+  analyzeDocument,
   diskFiles,
+  extensionsIn,
   isInside,
   isInstalledGame,
+  isSearchedFolder,
   languageOfTextFile,
   loadGameData,
   openInstalledGame,
@@ -17,9 +22,11 @@ import {
   textFolders,
   xmlFilesOf,
   type AnalysisContext,
+  type DocumentAnalysis,
   type FileSource,
   type GameData,
   type LibraryPatchUnknownElements,
+  type ScriptFolder,
 } from 'x4-script-core';
 
 export interface WorkspaceOptions {
@@ -47,9 +54,43 @@ interface Stamp {
   stamp: string;
 }
 
+/** The script and text folders of the game and the extensions. */
+interface Layout {
+  scripts: ScriptFolder[];
+  texts: string[];
+}
+
+/** What a change in the extension folders asks for: one file read again, the files of a folder, or a look at everything. */
+type Effect = 'file' | 'folder' | 'everything' | undefined;
+
+/** An analysis kept for the next question about the same file, with what it was made from. */
+interface KeptAnalysis {
+  key: string;
+  text: string;
+  context: AnalysisContext;
+  indexVersion: number;
+  textsVersion: number;
+  analysis: DocumentAnalysis;
+}
+
+/** The most analyses kept: an agent asks about one file, or goes back and forth between two. */
+const analysesKept = 2;
+
+/** The folders in an extension that make it one without a `content.xml`. */
+const extensionParts: ReadonlySet<string> = new Set(['t', 'md', 'aiscripts']);
+
 /** A path as the sets of this module hold it. */
 function keyOf(file: string): string {
   return path.resolve(file).toLowerCase();
+}
+
+/** Where a path leads once its links are followed, as a key; undefined when it is not there. */
+function realKeyOf(file: string): string | undefined {
+  try {
+    return realpathSync.native(file).toLowerCase();
+  } catch {
+    return undefined;
+  }
 }
 
 export class Workspace {
@@ -62,16 +103,27 @@ export class Workspace {
   problems: string[] = [];
   /** How long the last full load took, in milliseconds. */
   loadTime = 0;
+  /** Called after each full load, for the log. */
+  onLoad: (() => void) | undefined;
   private loaded = false;
+  /** The installed game's catalogs, opened once: they do not change while the server runs. */
+  private installedGame: FileSource | undefined;
   /** The script and text folders of the extensions, as last read; when they change, everything is read again. */
   private layout = '';
+  /** The extensions found in the extension folders, by key. */
+  private extensions = new Map<string, string>();
   /** The extensions' script and text folders, by key, whose XML files are read again when they change. */
   private watchedFolders = new Map<string, string>();
   /** The files of those folders, by key, with their modification time and size when last read. */
   private stamps = new Map<string, Stamp>();
-  private watchers: FSWatcher[] = [];
-  /** What the watchers reported since the last call; `all` when they could not say, or there are none. */
-  private changed: Set<string> | 'all' = 'all';
+  /** The folders watched, with where each leads. */
+  private watchers = new Map<string, { watcher: FSWatcher; real: string }>();
+  /**
+   * What the watchers reported since the last call, each path with whether it came, went or was renamed
+   * rather than changed; `all` when they could not say, or there are none.
+   */
+  private changed: Map<string, boolean> | 'all' = 'all';
+  private analyses: KeptAnalysis[] = [];
 
   constructor(readonly options: WorkspaceOptions) {
     this.extensionFolders = options.extensions.map((folder) => path.resolve(folder));
@@ -94,17 +146,24 @@ export class Workspace {
 
   /** Stops watching. */
   dispose(): void {
-    for (const watcher of this.watchers) {
+    for (const { watcher } of this.watchers.values()) {
       watcher.close();
     }
-    this.watchers = [];
+    this.watchers.clear();
     this.changed = 'all';
   }
 
-  /** Reads the game and the extensions. */
+  /** Reads the game and the extensions; once the game is read, only the extensions again. */
   load(): void {
     const started = performance.now();
     this.loaded = true;
+    this.read();
+    this.loadTime = performance.now() - started;
+    this.onLoad?.();
+  }
+
+  private read(): void {
+    const previous = this.game;
     this.game = undefined;
     this.problems = [];
     this.context = {
@@ -113,8 +172,10 @@ export class Workspace {
       ...(this.options.libraryPatchUnknownElements ? { libraryPatchUnknownElements: this.options.libraryPatchUnknownElements } : {}),
     };
     this.layout = '';
+    this.extensions = new Map();
     this.watchedFolders = new Map();
     this.stamps = new Map();
+    this.analyses = [];
     const gameFolder = this.gameFolder;
     let files: FileSource = diskFiles;
     if (this.options.unpacked !== undefined && gameFolder !== undefined) {
@@ -128,7 +189,7 @@ export class Workspace {
         this.problems.push(`Not an installed game, it has no 01.cat: ${gameFolder}`);
         return;
       }
-      files = openInstalledGame(gameFolder);
+      files = this.installedGame ??= openInstalledGame(gameFolder);
     }
     // The mods installed in the game, for the extensions that depend on them or patch their files.
     const installed = this.options.game === undefined ? undefined : path.resolve(this.options.game);
@@ -145,7 +206,13 @@ export class Workspace {
     }
     // Before reading: what changes meanwhile is read again on the next call.
     this.watch();
-    const game = loadGameData(gameFolder, { files, extensionFolders: this.extensionFolders, index: true });
+    const game = loadGameData(gameFolder, {
+      files,
+      extensionFolders: this.extensionFolders,
+      index: true,
+      gameLanguages: new Set([this.options.language, '44']),
+      ...(previous ? { previous } : {}),
+    });
     this.problems.push(...game.problems);
     if (Object.keys(game.schemas.schemas).length === 0) {
       return;
@@ -159,58 +226,91 @@ export class Workspace {
     if (game.properties) {
       this.context.properties = game.properties;
     }
-    this.layout = this.currentLayout(game);
-    this.watchedFolders = this.foldersToWatch(game);
+    const layout = this.currentLayout(game);
+    this.layout = JSON.stringify(layout);
+    this.extensions = extensionsOf(layout);
+    this.watchedFolders = this.foldersToWatch(layout);
+    this.watchLinks();
     this.stamps = this.currentStamps();
-    this.loadTime = performance.now() - started;
   }
 
   /** Watches the extension folders, once; without watchers every call looks at every file. */
   private watch(): void {
-    if (this.watchers.length > 0) {
+    if (this.watchers.size > 0) {
       return;
     }
-    this.changed = new Set();
+    this.changed = new Map();
     for (const folder of this.extensionFolders) {
-      try {
-        const watcher = watch(folder, { recursive: true }, (_event, name) => {
-          if (name === null) {
-            this.changed = 'all';
-          } else if (this.changed !== 'all') {
-            this.changed.add(path.join(folder, name.toString()));
-          }
-        });
-        watcher.on('error', () => {
-          this.changed = 'all';
-        });
-        // The server ends when its client goes; a watcher does not keep it.
-        watcher.unref();
-        this.watchers.push(watcher);
-      } catch {
-        this.dispose();
+      if (!this.watchFolder(folder)) {
         return;
+      }
+    }
+  }
+
+  /** Watches a folder and what is in it; returns false, with every watcher stopped, when that is not possible. */
+  private watchFolder(folder: string): boolean {
+    try {
+      const watcher = watch(folder, { recursive: true }, (event, name) => {
+        if (name === null) {
+          this.changed = 'all';
+        } else if (this.changed !== 'all') {
+          const file = path.join(folder, name.toString());
+          this.changed.set(file, event === 'rename' || this.changed.get(file) === true);
+        }
+      });
+      watcher.on('error', () => {
+        this.changed = 'all';
+      });
+      // The server ends when its client goes; a watcher does not keep it.
+      watcher.unref();
+      this.watchers.set(folder, { watcher, real: realKeyOf(folder) ?? keyOf(folder) });
+      return true;
+    } catch {
+      this.dispose();
+      return false;
+    }
+  }
+
+  /** Watches the extensions, and their script and text folders, that are links: the watcher of a folder does not follow those in it. */
+  private watchLinks(): void {
+    for (const folder of [...this.extensions.values(), ...this.watchedFolders.values()]) {
+      if (this.watchers.size === 0) {
+        return;
+      }
+      // A mod installed in the game, read because an extension needs it, lies elsewhere and is not being written.
+      if (!this.extensionFolders.some((given) => isInside(folder, given))) {
+        continue;
+      }
+      const real = realKeyOf(folder);
+      const followed = [...this.watchers].some(
+        ([watched, known]) =>
+          (keyOf(watched) === keyOf(folder) || isInside(folder, watched)) && real === path.join(known.real, path.relative(watched, folder)).toLowerCase()
+      );
+      if (real !== undefined && !followed) {
+        this.watchFolder(folder);
       }
     }
   }
 
   /**
    * Reads what changed in the extensions since the last call: the XML files of their script and text
-   * folders the watchers named; every file when they named a folder that came or went, a `content.xml`,
-   * or nothing usable; and everything when the extensions' folders changed, an extension added or its
-   * `content.xml` naming other dependencies.
+   * folders the watchers named; every file when what they named may be an extension or a script folder
+   * that came or went, or a `content.xml`; and everything when the extensions' folders changed, an
+   * extension added or its `content.xml` naming other dependencies.
    */
   refresh(): void {
     const game = this.game;
-    const changed = this.watchers.length > 0 ? this.changed : 'all';
+    const changed = this.watchers.size > 0 ? this.changed : 'all';
     if (!game || (changed !== 'all' && changed.size === 0)) {
       return;
     }
-    this.changed = this.watchers.length > 0 ? new Set() : 'all';
-    if (changed !== 'all' && [...changed].every((file) => this.affectsFilesOnly(file))) {
-      this.touch(changed);
+    this.changed = this.watchers.size > 0 ? new Map() : 'all';
+    const files = changed === 'all' ? undefined : this.filesToRead(changed);
+    if (files) {
+      this.touch(files);
       return;
     }
-    if (this.currentLayout(game) !== this.layout) {
+    if (JSON.stringify(this.currentLayout(game)) !== this.layout) {
       this.load();
       return;
     }
@@ -226,6 +326,27 @@ export class Workspace {
       }
     }
     this.stamps = current;
+  }
+
+  /** The files to read again for what the watchers named; undefined when everything has to be looked at. */
+  private filesToRead(changed: ReadonlyMap<string, boolean>): string[] | undefined {
+    const files: string[] = [];
+    for (const [file, moved] of changed) {
+      const effect = this.effectOf(file, moved);
+      if (effect === 'everything') {
+        return undefined;
+      }
+      if (effect === 'file') {
+        files.push(file);
+      } else if (effect === 'folder') {
+        const key = keyOf(file);
+        files.push(
+          ...xmlFilesOf(diskFiles, file),
+          ...[...this.stamps.values()].filter((stamp) => keyOf(path.dirname(stamp.file)) === key).map((stamp) => stamp.file)
+        );
+      }
+    }
+    return files;
   }
 
   /**
@@ -258,41 +379,78 @@ export class Workspace {
   }
 
   /**
-   * True when a path a watcher named changes no more than a file: an XML file, but no `content.xml`; a
-   * file of another kind; a watched folder still there, whose entries changed. A folder that came or went
-   * may be an extension or a script folder, and a path that is gone may have been one.
+   * What a path a watcher named asks for. Most ask for nothing: a file of another kind, the temporary file
+   * an agent or an editor writes before it takes the file's name, a folder something was written in, which
+   * is named itself. Everything is looked at for a `content.xml` that is an extension's or may make one,
+   * for a folder that came and may be or hold an extension, its texts or its patches of another, and for
+   * one that went with a script or text folder in it.
    */
-  private affectsFilesOnly(file: string): boolean {
-    // Hidden folders, `.git` and others, hold nothing the game reads.
-    const root = this.extensionFolders.find((folder) => isInside(file, folder));
+  private effectOf(file: string, moved: boolean): Effect {
+    // The innermost of the extension folders given: one may lie in another.
+    const root = this.extensionFolders.filter((folder) => isInside(file, folder) || keyOf(file) === keyOf(folder)).sort((a, b) => b.length - a.length)[0];
     const segments = root === undefined ? [] : path.relative(root, file).split(path.sep);
-    if (segments.some((segment) => segment.startsWith('.'))) {
-      return true;
+    // Hidden folders, `.git` and others, hold nothing the game reads.
+    if (root === undefined || segments.some((segment) => segment.startsWith('.'))) {
+      return undefined;
     }
     const name = path.basename(file).toLowerCase();
+    if (name === 'content.xml') {
+      return this.mayBeExtension(path.dirname(file), root) ? 'everything' : undefined;
+    }
     if (name.endsWith('.xml')) {
-      return name !== 'content.xml';
+      return 'file';
     }
+    if (!moved) {
+      return undefined;
+    }
+    const key = keyOf(file);
+    let directory: boolean;
     try {
-      return statSync(file).isFile() || this.watchedFolders.has(keyOf(file));
+      directory = statSync(file).isDirectory();
     } catch {
-      return false;
+      return [...this.watchedFolders.keys()].some((folder) => folder === key || folder.startsWith(key + path.sep)) ? 'everything' : undefined;
     }
+    if (!directory) {
+      return undefined;
+    }
+    if (this.watchedFolders.has(key)) {
+      return 'folder';
+    }
+    const holder = this.extensionHolding(file, root);
+    if (holder !== undefined) {
+      const inside = path.relative(holder, file).toLowerCase().split(path.sep);
+      return (inside.length === 1 && inside[0] === 't') || inside[0] === 'extensions' ? 'everything' : undefined;
+    }
+    return this.mayBeExtension(file, root) && (this.extensions.has(key) || extensionParts.has(name) || extensionsIn(file).length > 0)
+      ? 'everything'
+      : undefined;
+  }
+
+  /** The extension a path lies in, of those in the extension folder given; undefined for the extension's own folder. */
+  private extensionHolding(file: string, root: string): string | undefined {
+    return [...this.extensions.values()].find((extension) => isInside(file, extension) && (keyOf(extension) === keyOf(root) || isInside(extension, root)));
+  }
+
+  /** True when a folder is an extension or would be found as one: extensions are not looked for in others, nor where builds and packages lie. */
+  private mayBeExtension(folder: string, root: string): boolean {
+    if (this.extensions.has(keyOf(folder)) || keyOf(folder) === keyOf(root)) {
+      return true;
+    }
+    return this.extensionHolding(folder, root) === undefined && path.relative(root, folder).split(path.sep).every(isSearchedFolder);
   }
 
   /** The folders whose files are watched, the extensions' own: the game's and its DLCs' do not change. */
-  private foldersToWatch(game: GameData): Map<string, string> {
-    const scripts = scriptFolders(game.folder, this.extensionFolders, game.files)
-      .filter((folder) => folder.source !== 'game' && !folder.bundled)
-      .map((folder) => folder.folder);
-    const texts = textFolders(game.folder, this.extensionFolders, game.files).filter((folder) =>
-      this.extensionFolders.some((extensions) => isInside(folder, extensions))
-    );
+  private foldersToWatch(layout: Layout): Map<string, string> {
+    const scripts = layout.scripts.filter((folder) => folder.source !== 'game' && !folder.bundled).map((folder) => folder.folder);
+    const texts = layout.texts.filter((folder) => this.extensionFolders.some((extensions) => isInside(folder, extensions)));
     return new Map([...scripts, ...texts].map((folder) => [keyOf(folder), folder]));
   }
 
-  private currentLayout(game: GameData): string {
-    return JSON.stringify([scriptFolders(game.folder, this.extensionFolders, game.files), textFolders(game.folder, this.extensionFolders, game.files)]);
+  private currentLayout(game: GameData): Layout {
+    return {
+      scripts: scriptFolders(game.folder, this.extensionFolders, game.files),
+      texts: textFolders(game.folder, this.extensionFolders, game.files),
+    };
   }
 
   /** The XML files of the watched folders on disk, by key, with their modification time and size. */
@@ -334,6 +492,44 @@ export class Workspace {
       }
     }
   }
+
+  /**
+   * The analysis of a file with a text, for questions about places in it: the one made for the last
+   * question while the text, the scripts and the texts are the same. A large script of the game takes a
+   * quarter of a second to analyse, and a question about it a millisecond.
+   */
+  analysisOf(file: string, text: string): DocumentAnalysis {
+    const key = keyOf(file);
+    const context = this.context;
+    // Read before the analysis: making it may read more, which does not make it out of date.
+    const indexVersion = context.index?.version ?? 0;
+    const textsVersion = context.texts?.version ?? 0;
+    const known = this.analyses.find((kept) => kept.key === key);
+    this.analyses = this.analyses.filter((kept) => kept !== known);
+    const current =
+      known && known.text === text && known.context === context && known.indexVersion === indexVersion && known.textsVersion === textsVersion
+        ? known
+        : {
+            key,
+            text,
+            context,
+            indexVersion,
+            textsVersion,
+            analysis: analyzeDocument(TextDocument.create(pathToFileURL(path.resolve(file)).toString(), 'xml', 0, text), context),
+          };
+    this.analyses = [current, ...this.analyses].slice(0, analysesKept);
+    return current.analysis;
+  }
+}
+
+/** The folders of the extensions of a layout that are not part of the game, by key: each has its `libraries` listed. */
+function extensionsOf(layout: Layout): Map<string, string> {
+  return new Map(
+    layout.scripts
+      .filter((folder) => folder.library && folder.source !== 'game' && !folder.bundled)
+      .map((folder) => path.dirname(folder.folder))
+      .map((folder) => [keyOf(folder), folder])
+  );
 }
 
 /** A file's modification time and size; undefined when it is gone. */

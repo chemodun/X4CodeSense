@@ -70,6 +70,7 @@ export * from './features/folding';
 export * from './features/inlayHints';
 export * from './features/codeLens';
 export * from './features/workspaceSymbols';
+export * from './features/spelling';
 export * from './features/codeActions';
 export * from './features/semanticTokens';
 export * from './features/pathTokens';

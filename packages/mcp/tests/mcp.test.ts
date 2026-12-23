@@ -106,11 +106,20 @@ interface CheckReport {
   summary: { files: number; scripts: number; patches: number; findings: number; errors: number; warnings: number; schemaValidation: boolean };
 }
 
-interface FoundName extends Place {
+interface FoundName {
+  file: string;
+  line: number;
+  column: number;
+  text?: string;
   name: string;
   qualified: string;
   kind: string;
   in: string;
+}
+
+interface FoundNames {
+  names: FoundName[];
+  note?: string;
 }
 
 beforeAll(async () => {
@@ -127,6 +136,12 @@ beforeAll(async () => {
   });
   unpacked = path.join(workDir, 'unpacked');
   cpSync(fixtureUnpacked, unpacked, { recursive: true });
+  // As many children as the game's elements that hold actions have, which the fixture's have not.
+  const many = Array.from({ length: 70 }, (_, index) => `<xs:element name="child_${index + 1}" type="xs:string" />`).join('');
+  writeFileSync(
+    path.join(unpacked, 'libraries', 'many.xsd'),
+    `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="holder"><xs:complexType><xs:choice>${many}</xs:choice></xs:complexType></xs:element></xs:schema>\n`
+  );
   extensions = path.join(workDir, 'extensions');
   const mod = path.join(extensions, 'mod_a');
   mkdirSync(path.join(mod, 'md'), { recursive: true });
@@ -241,21 +256,32 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
   });
 
   describe('describe_element', () => {
-    it('gives the attributes with their types and whether they are expressions, and the children', async () => {
-      const element = await call<{ element: string; attributes: { name: string; type: string; required: boolean; expression: boolean; values?: string[] }[] }>(
-        'describe_element',
-        { name: 'set_value', script: 'md' }
-      );
+    /** The names of the attributes of a description, a line each. */
+    const namesIn = (attributes: string[]): string[] => attributes.map((line) => line.slice(0, line.indexOf(':')));
+
+    it('gives the attributes with their types and whether they are expressions, a line each, and the children', async () => {
+      const element = await call<{ element: string; attributes: string[] }>('describe_element', { name: 'set_value', script: 'md' });
       expect(element.element).toBe('set_value');
-      expect(element.attributes.find((attribute) => attribute.name === 'name')).toMatchObject({ type: 'lvalueexpression', required: true, expression: true });
-      expect(element.attributes.find((attribute) => attribute.name === 'operation')).toMatchObject({ required: false, values: ['set', 'add', 'subtract'] });
-      const cue = await call<{ children: string[] }>('describe_element', { name: 'cue', script: 'md' });
+      expect(element.attributes.find((line) => line.startsWith('name:'))).toMatch(/^name: lvalueexpression, required\b/);
+      expect(element.attributes.find((line) => line.startsWith('operation:'))).toMatch(/\bone of set\|add\|subtract\b/);
+      expect(element.attributes.every((line) => !line.includes('\n'))).toBe(true);
+      const cue = await call<{ children: string[]; moreChildren?: number }>('describe_element', { name: 'cue', script: 'md' });
       expect(cue.children).toEqual(expect.arrayContaining(['conditions', 'actions', 'cues']));
+      expect(cue.moreChildren).toBeUndefined();
+    });
+
+    it('names the first children of an element that allows many, and those like one it does not allow', async () => {
+      const holder = await call<{ children: string[]; moreChildren: number }>('describe_element', { name: 'holder', library: 'many' });
+      expect([holder.children.length, holder.children[59], holder.moreChildren]).toEqual([60, 'child_60', 10]);
+      // Also one that is not among those named.
+      expect(await call('describe_element', { name: 'child_70', library: 'many', parent: 'holder' })).toMatchObject({ element: 'child_70' });
+      const other = await callOn(client, 'describe_element', { name: 'chld_70', library: 'many', parent: 'holder' });
+      expect(other).toMatchObject({ error: true, text: expect.stringMatching(/^<holder> does not allow <chld_70>\. Similar ones it allows: child_70\b/) });
     });
 
     it('takes the declaration under a parent, and one attribute in full', async () => {
-      const param = await call<{ attributes: { name: string }[] }>('describe_element', { name: 'param', script: 'md', parent: 'params' });
-      expect(param.attributes.map((attribute) => attribute.name)).toContain('name');
+      const param = await call<{ attributes: string[] }>('describe_element', { name: 'param', script: 'md', parent: 'params' });
+      expect(namesIn(param.attributes)).toContain('name');
       const operation = await call<{ attribute: { values: { value: string }[] } }>('describe_element', {
         name: 'set_value',
         script: 'md',
@@ -265,12 +291,12 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
     });
 
     it('describes the elements of a library schema by its file name', async () => {
-      const discount = await call<{ element: string; library: string; attributes: { name: string; required: boolean }[]; children: string[] }>(
-        'describe_element',
-        { name: 'discount', library: 'Unlocks.xsd' }
-      );
+      const discount = await call<{ element: string; library: string; attributes: string[]; children: string[] }>('describe_element', {
+        name: 'discount',
+        library: 'Unlocks.xsd',
+      });
       expect(discount).toMatchObject({ element: 'discount', library: 'unlocks' });
-      expect(discount.attributes.map((attribute) => `${attribute.name}${attribute.required ? '!' : ''}`)).toEqual(['id!', 'name']);
+      expect(discount.attributes.map((line) => `${line.slice(0, line.indexOf(':'))}${line.includes(', required') ? '!' : ''}`)).toEqual(['id!', 'name']);
       expect(discount.children.sort()).toEqual(['actions', 'conditions', 'rechecktime']);
       const missing = await callOn(client, 'describe_element', { name: 'job', library: 'nothing' });
       expect(missing).toMatchObject({ error: true, text: 'The game files have no nothing.xsd of library files.' });
@@ -282,7 +308,10 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
     it('names similar elements for one it does not know', async () => {
       const unknown = await callOn(client, 'describe_element', { name: 'setvalue', script: 'md' });
       expect(unknown.error).toBe(true);
-      expect(unknown.text).toContain('set_value');
+      expect(unknown.text).toMatch(/Similar: set_value\b/);
+      // Two words of it before one, and before those that only start alike.
+      const words = await callOn(client, 'describe_element', { name: 'set_object_destroyed', script: 'md' });
+      expect(words.text).toMatch(/Similar: event_object_destroyed, set_value\b/);
       const notAllowed = await callOn(client, 'describe_element', { name: 'cue', script: 'md', parent: 'actions' });
       expect(notAllowed.error).toBe(true);
       expect(notAllowed.text).toContain('does not allow');
@@ -328,7 +357,8 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
 
   describe('find, definition and references', () => {
     it('finds cues and scripts by name, with their places and lines', async () => {
-      const names = await call<FoundName[]>('find', { query: 'Wanted' });
+      const { names, note } = await call<FoundNames>('find', { query: 'Wanted' });
+      expect(note).toBeUndefined();
       expect(names).toEqual([
         {
           name: 'Wanted',
@@ -338,19 +368,23 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
           file: target,
           line: 4,
           column: 16,
-          endLine: 4,
-          endColumn: 22,
           text: '<cue name="Wanted">',
         },
       ]);
-      const scripts = await call<FoundName[]>('find', { query: 'md.Caller' });
+      const scripts = (await call<FoundNames>('find', { query: 'md.Caller' })).names;
       expect(scripts[0]).toMatchObject({ name: 'Caller', kind: 'mdscript', file: caller });
+      // The line of a script is its root element, which says nothing about it.
+      expect(scripts[0].text).toBeUndefined();
     });
 
-    it('says so when no name contains the query', async () => {
-      const found = await call<{ note?: string } | FoundName[]>('find', { query: 'Nowhere' });
-      expect(Array.isArray(found) ? found : found.note).toBeTruthy();
-      expect(Array.isArray(found) ? found.length : 0).toBe(0);
+    it('says so when no name contains the query, and when there are more names than it gives', async () => {
+      expect(await call<FoundNames>('find', { query: 'Nowhere' })).toEqual({ names: [], note: "No name contains 'Nowhere'." });
+      const near = await call<FoundNames>('find', { query: 'Wntd' });
+      expect(near.names.map((name) => name.name)).toContain('Wanted');
+      expect(near.note).toBe("No name contains 'Wntd'; these have its letters in order.");
+      const cut = await call<FoundNames>('find', { query: 'e', limit: 1 });
+      expect(cut.names).toHaveLength(1);
+      expect(cut.note).toContain('The first 1, there are more');
     });
 
     it('goes from a cue reference to its definition and back', async () => {
@@ -412,20 +446,98 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
     it('shows a text as the game does, and how it is written', async () => {
       const text = await call<Record<string, unknown>>('text', { page: 1001, id: 4 });
       expect(text).toMatchObject({ page: 1001, id: 4, language: '44', text: 'Hull and Shield', written: '{1001,1} and {1001, 2}', pageTitle: 'Interface' });
-      expect(text.languages).toEqual(['44']);
-      const german = await call<Record<string, unknown>>('text', { page: 1001, id: 1, language: '49' });
-      expect(german).toMatchObject({ language: '49', text: 'Hülle', languages: ['49', '44'] });
+      // The game has its texts in every language: only for an extension's the languages are worth telling.
+      expect(text.languages).toBeUndefined();
     });
 
-    it('lists a page, searches the texts, and says what is missing', async () => {
+    it('reads another language of the game when it is asked for, by its number', async () => {
+      const files = async (): Promise<unknown> => (await call<Record<string, unknown>>('status')).textFiles;
+      const before = await files();
+      const german = await call<Record<string, unknown>>('text', { page: 1001, id: 1, language: '049' });
+      expect(german).toMatchObject({ language: '49', text: 'Hülle' });
+      expect(await files()).toBe((before as number) + 1);
+      const found = await call<{ texts: unknown[] }>('text', { search: 'hülle', language: '49', limit: 1 });
+      expect(found.texts).toEqual([{ page: 1001, id: 1, text: 'Hülle' }]);
+      const named = await callOn(client, 'text', { page: 1001, id: 1, language: 'German' });
+      expect(named).toMatchObject({ error: true, text: expect.stringContaining('49 Deutsch') });
+    });
+
+    it('lists a page or some of its texts, searches the texts, and says what is missing', async () => {
       const page = await call<{ title: string; texts: { id: number }[]; more?: number }>('text', { page: 1001, limit: 3 });
       expect(page.title).toBe('Interface');
       expect(page.texts.map((text) => text.id)).toEqual([1, 2, 3]);
+      expect(page.texts[0]).toEqual({ id: 1, text: 'Hull' });
       expect(page.more).toBe(4);
+      const some = await call<{ texts: Record<string, unknown>[] }>('text', { page: 1001, id: [4, 999] });
+      expect(some.texts).toEqual([
+        { id: 4, text: 'Hull and Shield' },
+        { id: 999, missing: true },
+      ]);
       const found = await call<{ texts: { page: number; id: number }[] }>('text', { search: 'SOLD to' });
       expect(found.texts).toMatchObject([{ page: 2000, id: 1 }]);
       const missing = await callOn(client, 'text', { page: 1001, id: 999 });
       expect(missing.error).toBe(true);
+    });
+
+    it('searches one page when it is given with the words, and takes no id with them', async () => {
+      const all = await call<{ texts: { page: number }[] }>('text', { search: 'hull' });
+      expect(all.texts.length).toBeGreaterThan(0);
+      expect((await call<{ texts: unknown[] }>('text', { search: 'hull', page: 2000 })).texts).toEqual([]);
+      expect((await call<{ texts: { page: number }[] }>('text', { search: 'hull', page: 1001 })).texts.every((text) => text.page === 1001)).toBe(true);
+      expect(await callOn(client, 'text', { search: 'hull', page: 1001, id: 1 })).toMatchObject({ error: true });
+    });
+
+    it('tells of a text of an extension which one it is from and the languages it exists in', async () => {
+      const folder = path.join(extensions, 'mod_a', 't');
+      const pageText = (text: string): string => `<language>\n  <page id="77001" title="Mod A">\n    ${text}\n  </page>\n</language>\n`;
+      mkdirSync(folder);
+      writeFileSync(path.join(folder, '0001-l044.xml'), pageText('<t id="1">Ours</t>'));
+      writeFileSync(path.join(folder, '0001-l033.xml'), pageText('<t id="1">A nous</t><t id="2">Seulement ici</t>'));
+      try {
+        const ours = await call<Record<string, unknown>>('text', { page: 77001, id: 1 });
+        expect(ours).toMatchObject({ text: 'Ours', languages: ['44', '33'] });
+        const page = await call<{ texts: unknown[] }>('text', { page: 77001 });
+        // A text only one language has is there all the same: scripts may use it.
+        expect(page.texts).toEqual([
+          { id: 1, text: 'Ours', extension: 'mod_a' },
+          { id: 2, text: 'Seulement ici', language: '33', extension: 'mod_a' },
+        ]);
+        const report = await call<CheckReport>('check', {
+          paths: [caller],
+          text: callerText.replace('exact="player.ship.cargo.list.count"', 'exact="{77001, 2}"'),
+        });
+        expect(report.findings.map((finding) => finding.code)).not.toContain('text-undefined');
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('arguments', () => {
+    it('takes the names agents guess for the ones they mean', async () => {
+      expect((await call<CheckReport>('check', { path: caller })).summary.files).toBe(1);
+      expect((await call<CheckReport>('check', { files: [caller, target] })).summary.files).toBe(2);
+      expect(await call('describe_element', { element: 'set_value', schema: 'md' })).toMatchObject({ element: 'set_value', script: 'md' });
+      expect(await call('describe_element', { name: 'discount', schema: 'unlocks.xsd' })).toMatchObject({ library: 'unlocks' });
+      expect((await call<FoundNames>('find', { name: 'Wanted' })).names[0]).toMatchObject({ qualified: 'md.Target.Wanted' });
+      expect((await call<{ texts: unknown[] }>('text', { page: 1001, ids: [1, 2] })).texts).toHaveLength(2);
+      expect((await call<{ texts: unknown[] }>('text', { page: 1001, query: 'shield', limit: 1 })).texts).toEqual([{ page: 1001, id: 2, text: 'Shield' }]);
+    });
+
+    it('refuses other names, and says what the tool takes', async () => {
+      const unknown = await callOn(client, 'text', { page: 1001, id: 1, bogus: true });
+      expect(unknown).toEqual({ error: true, text: "Arguments of text: unknown 'bogus'. It takes page, id, search, language, limit." });
+      const references = await callOn(client, 'references', { name: 'md.Target.Wanted' });
+      expect(references.error).toBe(true);
+      expect(references.text).toContain('It takes file (required), line (required), column (required). For a name, find gives its file, line and column.');
+      expect((await callOn(client, 'check', {})).text).toContain('It takes paths (required), text, severity.');
+      // Not over the argument itself: the call then says two things.
+      expect((await callOn(client, 'check', { paths: [caller], file: target })).text).toContain("unknown 'file'");
+      expect((await callOn(client, 'nothing')).text).toContain('The tools: check, describe_element');
+    });
+
+    it('takes any argument for the tool without one: some clients invent it', async () => {
+      expect(await call('status', { random_string: 'x' })).toMatchObject({ loaded: true });
     });
   });
 
@@ -433,12 +545,11 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
     it('sees a script written, changed and deleted, without waiting', async () => {
       const added = path.join(extensions, 'mod_a', 'md', 'added.xml');
       writeFileSync(added, '<mdscript name="Added">\n  <cues>\n    <cue name="FirstVersion" />\n  </cues>\n</mdscript>\n');
-      expect((await call<FoundName[]>('find', { query: 'FirstVersion' })).map((name) => name.qualified)).toEqual(['md.Added.FirstVersion']);
+      expect((await call<FoundNames>('find', { query: 'FirstVersion' })).names.map((name) => name.qualified)).toEqual(['md.Added.FirstVersion']);
       writeFileSync(added, '<mdscript name="Added">\n  <cues>\n    <cue name="SecondVersion" />\n  </cues>\n</mdscript>\n');
-      expect((await call<FoundName[]>('find', { query: 'SecondVersion' })).map((name) => name.qualified)).toEqual(['md.Added.SecondVersion']);
+      expect((await call<FoundNames>('find', { query: 'SecondVersion' })).names.map((name) => name.qualified)).toEqual(['md.Added.SecondVersion']);
       rmSync(added);
-      const gone = await call<{ note?: string } | FoundName[]>('find', { query: 'SecondVersion' });
-      expect(Array.isArray(gone) ? gone : []).toEqual([]);
+      expect((await call<FoundNames>('find', { query: 'SecondVersion' })).names).toEqual([]);
     });
 
     it('checks a file against what another file says now', async () => {
@@ -458,7 +569,7 @@ describe('x4-script-mcp', { timeout: 30_000 }, () => {
       writeFileSync(path.join(mod, 'content.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<content id="mod_b" name="Mod B" version="100" save="0" />\n');
       writeFileSync(path.join(mod, 'md', 'other.xml'), '<mdscript name="Other">\n  <cues>\n    <cue name="InModB" />\n  </cues>\n</mdscript>\n');
       try {
-        expect((await call<FoundName[]>('find', { query: 'InModB' })).map((name) => name.in)).toEqual(['md.Other (mod_b)']);
+        expect((await call<FoundNames>('find', { query: 'InModB' })).names.map((name) => name.in)).toEqual(['md.Other (mod_b)']);
       } finally {
         rmSync(mod, { recursive: true, force: true });
       }
@@ -513,7 +624,12 @@ describe('x4-script-mcp options', { timeout: 30_000 }, () => {
     const logged = new Client({ name: 'x4-script-mcp-test', version: '0' });
     await logged.connect(transport);
     try {
+      // The game is read on the first call that needs it, not for a session that makes none.
+      await logged.listTools();
+      expect((await callOn(logged, 'check', {})).error).toBe(true);
+      expect(log).not.toContain('x4-script-mcp: read');
       await callOn(logged, 'describe_element', { name: 'cue', script: 'md' });
+      expect(log).toMatch(/x4-script-mcp: read .* in [\d.]+ s: 2 script files/);
       await callOn(logged, 'describe_element', { name: 'nothing', script: 'md' });
       await callOn(logged, 'check', { paths: [caller], text: callerText });
       expect(log).toMatch(/x4-script-mcp: describe_element \{"name":"cue","script":"md"\} in \d+ ms: \d+ characters/);

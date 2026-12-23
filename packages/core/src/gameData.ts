@@ -35,6 +35,11 @@ export interface GameData {
 export interface GameDataOptions extends TextLoadOptions {
   /** Also index the scripts of the game and of the extension folders. */
   index?: boolean;
+  /**
+   * An earlier load of the same game folder, when only the extensions changed: its schemas and script
+   * properties, and what it read of the game's and its DLCs' texts and scripts, are taken as they are.
+   */
+  previous?: GameData;
 }
 
 /**
@@ -44,10 +49,11 @@ export interface GameDataOptions extends TextLoadOptions {
  */
 export function loadGameData(gameFolder: string, options: GameDataOptions = {}): GameData {
   const files = options.files ?? diskFiles;
-  const textOptions: TextLoadOptions = { ...options, files };
+  const previous = options.previous;
+  const textOptions: TextLoadOptions = { ...options, files, ...(previous ? { previousTexts: previous.texts } : {}) };
   const libraries = path.join(gameFolder, 'libraries');
-  const schemas = loadSchemas(libraries, files);
-  const properties = loadScriptProperties(libraries, files);
+  const schemas = previous?.schemas ?? loadSchemas(libraries, files);
+  const properties = previous ? previous.properties : loadScriptProperties(libraries, files);
   const problems = [...(files.problems ?? []), ...schemas.problems.map((problem) => `${problem.file}: ${problem.message}`)];
   if (properties) {
     problems.push(...properties.problems);
@@ -83,7 +89,7 @@ export function loadGameData(gameFolder: string, options: GameDataOptions = {}):
     data.properties = properties;
   }
   if (options.index) {
-    data.index = loadScriptIndex(gameFolder, options.extensionFolders, schemas, files);
+    data.index = loadScriptIndex(gameFolder, options.extensionFolders, schemas, files, previous?.index);
   }
   return data;
 }

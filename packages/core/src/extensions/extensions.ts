@@ -40,9 +40,14 @@ const searchDepth = 3;
 /** Folders that never hold an extension a script refers to. */
 const skippedFolders: ReadonlySet<string> = new Set(['node_modules', 'out', 'dist']);
 
+/** True for the name of a folder that extensions are looked for in: not hidden, and none that holds packages or builds. */
+export function isSearchedFolder(name: string): boolean {
+  return !name.startsWith('.') && !skippedFolders.has(name.toLowerCase());
+}
+
 function subfolders(files: FileSource, folder: string): string[] {
   return subfolderNames(files, folder)
-    .filter((name) => !name.startsWith('.') && !skippedFolders.has(name.toLowerCase()))
+    .filter(isSearchedFolder)
     .sort((a, b) => a.localeCompare(b))
     .map((name) => path.join(folder, name));
 }

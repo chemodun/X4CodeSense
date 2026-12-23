@@ -697,7 +697,21 @@ export class ScriptIndex {
     return signatureOf(entry) !== before;
   }
 
-  /** Grows with each file set or forgotten: what was worked out from the index at another version may be out of date. */
+  /** Indexes a file as another index holds it, made with the same schemas; returns false when that one does not know it. */
+  takeFile(file: string, from: ScriptIndex): boolean {
+    const key = keyOf(file);
+    const entry = from.files.get(key);
+    if (!entry) {
+      return false;
+    }
+    this.files.set(key, entry);
+    this.changes++;
+    this.lookups = undefined;
+    this.referenceLookup = undefined;
+    return true;
+  }
+
+  /** Grows with each file set or forgotten and each folder added: what was worked out from the index at another version may be out of date. */
   get version(): number {
     return this.changes;
   }
@@ -892,6 +906,7 @@ export class ScriptIndex {
   /** Records a script folder read for a source, so files created in it later are indexed too; sources load in the order they are added. */
   addFolder(folder: ScriptFolder): void {
     this.folders.set(keyOf(folder.folder), folder);
+    this.changes++;
     if (!this.sourceOrder.has(folder.source)) {
       this.sourceOrder.set(folder.source, this.sourceOrder.size);
     }
@@ -1360,19 +1375,28 @@ export function scriptFiles(folders: readonly ScriptFolder[], files: FileSource 
   return folders.filter((folder) => !folder.library).flatMap((folder) => xmlFiles(files, folder.folder).map((file) => ({ file, source: folder.source })));
 }
 
-/** Indexes the scripts of the game and of extension folders at once. Unreadable files are left out. */
+/**
+ * Indexes the scripts of the game and of extension folders at once. Unreadable files are left out. With an
+ * earlier index of the same game folder and schemas, the scripts it holds of the game and its DLCs are not
+ * read again.
+ */
 export function loadScriptIndex(
   gameFolder: string | undefined,
   extensionFolders: readonly string[] = [],
   schemas?: SchemaSet,
-  files: FileSource = diskFiles
+  files: FileSource = diskFiles,
+  previous?: ScriptIndex
 ): ScriptIndex {
   const index = new ScriptIndex(schemas, files);
   const folders = scriptFolders(gameFolder, extensionFolders, files);
   for (const folder of folders) {
     index.addFolder(folder);
   }
+  const ofGame = new Set(folders.filter((folder) => folder.source === 'game' || folder.bundled).map((folder) => keyOf(folder.folder)));
   for (const source of scriptFiles(folders, files)) {
+    if (previous && ofGame.has(keyOf(path.dirname(source.file))) && index.takeFile(source.file, previous)) {
+      continue;
+    }
     try {
       index.setText(source.file, files.readText(source.file), source.source);
     } catch {

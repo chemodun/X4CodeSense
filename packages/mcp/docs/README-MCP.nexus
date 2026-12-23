@@ -38,7 +38,7 @@ It does not update itself: download it again for a new version.
 [*][b]--game[/b] the installed game, the folder holding [b]X4.exe[/b]; or [b]--unpacked[/b] the extracted game files.
 [*][b]--extensions[/b] your extension, or a folder of extensions: those the agent writes and those they use. May be given several times.
 [*][b]--language[/b] the language texts are shown in, [b]44[/b] (English) by default.
-[*][b]--port[/b] serves it at [b]http://127.0.0.1:<port>/mcp[/b], for agents that are given a URL.
+[*][b]--port[/b] serves it at [b]http://127.0.0.1:<port>/mcp[/b], for agents that are given a URL. With several agents or sessions at a time, start it once this way and give them all the URL: otherwise each session that uses it holds the game in memory, some 500 MB.
 [/list]
 Agents use the tools they are told about. Say in your agent's instructions ([b]CLAUDE.md[/b], [b]AGENTS.md[/b], [b].github/copilot-instructions.md[/b]) to ask [b]describe_element[/b] and [b]expression_type[/b] before writing an element or an expression, rather than searching the game's [b].xsd[/b] files and [b]scriptproperties.xml[/b], and to run [b]check[/b] after every change to a script.
 

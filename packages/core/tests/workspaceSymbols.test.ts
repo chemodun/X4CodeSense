@@ -83,6 +83,18 @@ describe('workspace symbols', () => {
     expect(workspaceSymbols(index, '', { limit: 2 })).toHaveLength(2);
   });
 
+  it('takes the scripts of the game from an earlier index, and reads the extensions again', () => {
+    const again = loadScriptIndex(gameFolder, [modsFolder], undefined, undefined, index);
+    expect(shown(workspaceSymbols(again, ''))).toEqual(shown(workspaceSymbols(index, '')));
+    expect(again.scripts('md', 'Setup')[0]).toBe(index.scripts('md', 'Setup')[0]);
+    expect(again.scripts('md', 'Mine')[0]).not.toBe(index.scripts('md', 'Mine')[0]);
+    expect(again.scripts('md', 'Mine')[0]).toEqual(index.scripts('md', 'Mine')[0]);
+    // An index of its own: what is forgotten in one stays in the other.
+    again.removeFile(path.join(gameFolder, 'md', 'setup.xml'));
+    expect(workspaceSymbols(again, 'setup')).toEqual([]);
+    expect(workspaceSymbols(index, 'setup').map((symbol) => symbol.name)).toEqual(['Setup']);
+  });
+
   describe('while typing', () => {
     it('names what the open document has so far, a name being typed as far as it goes', () => {
       const copy = loadScriptIndex(gameFolder, [modsFolder]);

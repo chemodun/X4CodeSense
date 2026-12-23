@@ -5,7 +5,7 @@
  */
 import * as path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { loadGameData, openInstalledGame, type GameData, type InstalledGame } from '../src';
+import { languageOfTextFile, loadGameData, openInstalledGame, textFolders, xmlFilesOf, type GameData, type InstalledGame } from '../src';
 
 const installed = process.env.X4_GAME;
 const extracted = process.env.X4_EXTRACTED;
@@ -38,6 +38,33 @@ describe.skipIf(!installed)('the installed game read in place', { timeout: 120_0
     expect(game.schemas.diff).toBeDefined();
     expect(game.properties).toBeDefined();
     expect(game.texts.textCount).toBeGreaterThan(0);
+  });
+
+  it('has every text in every language, so the others can wait until they are asked for (TextLoadOptions.gameLanguages)', () => {
+    const idsByLanguage = new Map<string, Set<string>>();
+    for (const folder of textFolders(root, [], files)) {
+      for (const file of xmlFilesOf(files, folder)) {
+        const language = languageOfTextFile(path.basename(file));
+        if (language === undefined || language === '*') {
+          continue;
+        }
+        const ids = idsByLanguage.get(language) ?? new Set<string>();
+        idsByLanguage.set(language, ids);
+        let page = '';
+        // The game's text files are plain lists of pages and texts: scanning all 16 languages would take half a minute.
+        for (const found of files.readText(file).matchAll(/<page\b[^>]*?\bid="(\d+)"|<t\b[^>]*?\bid="(\d+)"/g)) {
+          if (found[1] !== undefined) {
+            page = found[1];
+          } else {
+            ids.add(`${page},${found[2]}`);
+          }
+        }
+      }
+    }
+    const inEnglish = idsByLanguage.get('44') ?? new Set<string>();
+    expect(inEnglish.size).toBe(game.texts.textCount);
+    const different = [...idsByLanguage].filter(([, ids]) => ids.size !== inEnglish.size || [...ids].some((id) => !inEnglish.has(id)));
+    expect(different.map(([language]) => language)).toEqual([]);
   });
 
   it.skipIf(!extracted)('gives the game data of the extraction', () => {

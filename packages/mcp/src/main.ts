@@ -11,7 +11,9 @@ const usage = `Usage: x4-script-mcp [options]
 
 An MCP server on standard input and output, or with --port on http://127.0.0.1:<port>/mcp: what
 X4CodeSense knows of X4 scripts, as tools for AI agents. The game files are read on the first call,
-over HTTP at once; the extensions' files again whenever they change.
+over HTTP at once; the extensions' files again whenever they change. On standard input and output
+every session of an agent starts a server of its own, each with the game in memory once it is used:
+for several sessions at a time, start one with --port and give the agents its URL.
 
 Options:
   --unpacked <folder>   extracted vanilla game files, the folder holding libraries, md and aiscripts
@@ -27,7 +29,8 @@ Options:
   --extensions <folder> an extension, or a folder of extensions, whose scripts and texts are read
                         besides the game's: those written and those they refer to; may be given
                         several times (default: the current folder)
-  --language <number>   the language texts are shown in, 44 for English (default)
+  --language <number>   the language texts are shown in, 44 for English (default); the game's other
+                        languages are read only when a call of the text tool asks for one
   --no-structure        do not check the order and completeness of child elements
   --no-type-guesses     type variables only by what the scripts and the schemas state, not by
                         guesses from the names and documentation of actions (create_ship: a ship)
@@ -124,9 +127,8 @@ function serverVersion(): string | undefined {
   }
 }
 
-/** Reads the game files and the extensions now, and logs what was read. */
-function readNow(workspace: Workspace): void {
-  workspace.current();
+/** Logs what a full load read. */
+function logLoad(workspace: Workspace): void {
   for (const problem of workspace.problems.slice(0, 50)) {
     console.error(problem);
   }
@@ -160,7 +162,7 @@ async function mainHttp(workspace: Workspace, port: number): Promise<number | un
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  setImmediate(() => readNow(workspace));
+  setImmediate(() => workspace.current());
   return undefined;
 }
 
@@ -178,14 +180,12 @@ async function main(argv: string[]): Promise<number | undefined> {
     return 0;
   }
   const workspace = new Workspace(options);
+  workspace.onLoad = () => logLoad(workspace);
   if (options.port !== undefined) {
     return mainHttp(workspace, options.port);
   }
+  // The first call reads the game: clients start their servers with every session, and most never call one.
   const server = createServer(workspace, serverVersion());
-  // Read once the client is ready, so the handshake is not kept waiting; a call before waits for it.
-  server.server.oninitialized = () => {
-    setImmediate(() => readNow(workspace));
-  };
   server.server.onclose = () => workspace.dispose();
   await server.connect(new StdioServerTransport());
   return undefined;

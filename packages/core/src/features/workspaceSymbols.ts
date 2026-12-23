@@ -57,7 +57,20 @@ function matchRank(text: string, query: string): number | undefined {
   return 3;
 }
 
-function candidates(index: ScriptIndex): IndexSymbol[] {
+/** The names of an index as last listed, with the version of the index they were listed at. */
+const listed = new WeakMap<ScriptIndex, { version: number; symbols: IndexSymbol[] }>();
+
+/** Every name of the index, listed again only when it changed. */
+function candidates(index: ScriptIndex): readonly IndexSymbol[] {
+  let known = listed.get(index);
+  if (known?.version !== index.version) {
+    known = { version: index.version, symbols: listSymbols(index) };
+    listed.set(index, known);
+  }
+  return known.symbols;
+}
+
+function listSymbols(index: ScriptIndex): IndexSymbol[] {
   const result: IndexSymbol[] = [];
   // Per file, not per name: a source is looked up by a normalised path.
   const sources = new Map<string, string>();

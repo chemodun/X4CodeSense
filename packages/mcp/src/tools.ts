@@ -3,13 +3,12 @@
  * only. Lines and columns count from 1, columns in UTF-16 code units, as editors count them.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import * as path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { TextDocument } from 'vscode-languageserver-textdocument';
+import { fileURLToPath } from 'node:url';
+import { readArguments, type ToolArguments } from './arguments';
 import { serverIcon } from './icon';
 import {
-  analyzeDocument,
   chainAtToken,
   checkFile,
   collectScriptFolders,
@@ -26,6 +25,7 @@ import {
   referencesAt,
   resolveChain,
   severities,
+  spellingSuggestions,
   xmlFilesOf,
   type ChainOwner,
   type DocumentAnalysis,
@@ -54,6 +54,10 @@ const locationLimit = 200;
 const propertyLimit = 300;
 const valueLimit = 20;
 const fullValueLimit = 500;
+/** An element that holds actions allows some 900 elements; few others more than this. */
+const childLimit = 60;
+/** The most characters of a text a search shows: some texts of the game are whole pages. */
+const foundTextLimit = 300;
 
 /** How long a call waits for the watchers, in milliseconds: they tell of a change a few after it. */
 const watcherDelay = 15;
@@ -90,25 +94,45 @@ function limited<T>(items: readonly T[], limit: number): { shown: T[]; more?: nu
   return items.length > limit ? { shown: items.slice(0, limit), more: items.length - limit } : { shown: [...items] };
 }
 
+/** A text cut to a length, with what was cut marked. */
+function shortened(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+/** Up to `limit` names for a message, with how many were left out. */
+function namesShown(names: readonly string[], limit: number): string {
+  const { shown, more } = limited(names, limit);
+  return `${shown.join(', ')}${more ? ` and ${more} more` : ''}`;
+}
+
 /** Reads the lines of files for the places a call reports, each file once. */
 class Lines {
-  private readonly files = new Map<string, string[] | undefined>();
+  /** The texts, with the offsets their lines start at. */
+  private readonly files = new Map<string, { text: string; starts: number[] } | undefined>();
 
   constructor(private readonly game: GameData | undefined) {}
 
+  private read(file: string): { text: string; starts: number[] } | undefined {
+    try {
+      const text = this.game?.index?.currentText(file) ?? (this.game?.files ?? diskFiles).readText(file);
+      const starts = [0];
+      for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) {
+        starts.push(at + 1);
+      }
+      return { text, starts };
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The line, trimmed and shortened; undefined when the file cannot be read. */
   line(file: string, line: number): string | undefined {
-    let lines = this.files.get(file);
     if (!this.files.has(file)) {
-      try {
-        lines = (this.game?.index?.currentText(file) ?? (this.game?.files ?? diskFiles).readText(file)).split(/\r?\n/);
-      } catch {
-        lines = undefined;
-      }
-      this.files.set(file, lines);
+      this.files.set(file, this.read(file));
     }
-    const text = lines?.[line]?.trim();
-    return text === undefined ? undefined : text.length > 200 ? `${text.slice(0, 199)}…` : text;
+    const known = this.files.get(file);
+    const start = known?.starts[line];
+    return known === undefined || start === undefined ? undefined : shortened(known.text.slice(start, known.starts[line + 1]).trim(), 200);
   }
 }
 
@@ -134,13 +158,35 @@ function reportedFinding(finding: Finding): Record<string, unknown> {
   };
 }
 
-/** Names close to a wanted one, for a message: those that contain it or that it contains, then those that share its start. */
+/**
+ * Names close to a wanted one, for a message: the closest in spelling, those that contain it, then those that
+ * share words with it, a rare word counting more than one half the names have (`send_incoming_message`:
+ * those with `message` before those with `send`), then those that share its start or that it contains.
+ */
 function similar(names: Iterable<string>, wanted: string): string[] {
-  const lower = wanted.toLowerCase();
+  const lower = wanted.trim().toLowerCase();
   const all = [...new Set(names)];
-  const containing = all.filter((name) => name.toLowerCase().includes(lower) || lower.includes(name.toLowerCase()));
-  const sharing = all.filter((name) => !containing.includes(name) && name.toLowerCase().startsWith(lower.slice(0, 3)));
-  return [...containing, ...sharing].sort((a, b) => a.length - b.length || (a < b ? -1 : 1)).slice(0, 12);
+  const spelled = spellingSuggestions(wanted.trim(), all).map((suggestion) => suggestion.name);
+  const wordsOf = (name: string): string[] => [...new Set(name.toLowerCase().split('_'))];
+  const wantedWords = new Set(wordsOf(lower));
+  const having = new Map<string, number>();
+  for (const word of all.flatMap(wordsOf)) {
+    having.set(word, (having.get(word) ?? 0) + 1);
+  }
+  const closeness = (name: string): number => {
+    const own = name.toLowerCase();
+    if (own.includes(lower)) {
+      return 100;
+    }
+    const shared = wordsOf(name).reduce((sum, word) => sum + (wantedWords.has(word) ? 1 / (having.get(word) ?? 1) : 0), 0);
+    return shared > 0 ? shared : own.startsWith(lower.slice(0, 3)) || lower.includes(own) ? 0.0001 : 0;
+  };
+  const others = all
+    .filter((name) => !spelled.includes(name))
+    .map((name) => ({ name, closeness: closeness(name) }))
+    .filter((other) => other.closeness > 0)
+    .sort((a, b) => b.closeness - a.closeness || a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
+  return [...spelled, ...others.map((other) => other.name)].slice(0, 12);
 }
 
 function checkTool(workspace: Workspace, paths: readonly string[], text: string | undefined, least: (typeof severities)[number]): CallToolResult {
@@ -192,26 +238,48 @@ function checkTool(workspace: Workspace, paths: readonly string[], text: string 
   });
 }
 
-/** An attribute: its values by name only, the first few; in full, every value with its documentation. */
-function attributeOf(attribute: XsdAttribute, full: boolean): Record<string, unknown> {
+function typeOf(attribute: XsdAttribute): string | undefined {
+  return attribute.typeName ?? attribute.type.name ?? attribute.type.builtin;
+}
+
+/** An attribute in full: every value with its documentation. */
+function attributeOf(attribute: XsdAttribute): Record<string, unknown> {
   const values = enumerationsOf(attribute.type);
-  const { shown, more } = limited(values, full ? fullValueLimit : valueLimit);
+  const { shown, more } = limited(values, fullValueLimit);
   return {
     name: attribute.name,
-    type: attribute.typeName ?? attribute.type.name ?? attribute.type.builtin,
+    type: typeOf(attribute),
     required: attribute.required,
     ...(attribute.default === undefined ? {} : { default: attribute.default }),
     expression: isExpressionAttribute(attribute),
     ...(attribute.documentation ? { documentation: attribute.documentation } : {}),
     ...(values.length > 0
-      ? {
-          values: shown.map((value) =>
-            !full ? value.value : value.documentation ? { value: value.value, documentation: value.documentation } : { value: value.value }
-          ),
-        }
+      ? { values: shown.map((value) => (value.documentation ? { value: value.value, documentation: value.documentation } : { value: value.value })) }
       : {}),
     ...(more ? { moreValues: more } : {}),
   };
+}
+
+/**
+ * An attribute on a line: `operation: valueoperation, one of set|add|subtract - What to do`; `required`,
+ * the default, and `expression` where the name of the type does not say that the value is one. A search
+ * action has over a hundred attributes: as objects they are twice as long.
+ */
+function attributeLine(attribute: XsdAttribute): string {
+  const type = typeOf(attribute);
+  const { shown, more } = limited(
+    enumerationsOf(attribute.type).map((value) => value.value),
+    valueLimit
+  );
+  const facts = [
+    ...(type === undefined ? [] : [type]),
+    ...(attribute.required ? ['required'] : []),
+    ...(isExpressionAttribute(attribute) && !type?.includes('expression') ? ['expression'] : []),
+    ...(attribute.default === undefined ? [] : [`default ${attribute.default}`]),
+    ...(shown.length > 0 ? [`one of ${shown.join('|')}${more ? ` and ${more} more` : ''}`] : []),
+  ];
+  const documentation = attribute.documentation?.replace(/\s+/g, ' ').trim();
+  return `${attribute.name}: ${facts.join(', ')}${documentation ? ` - ${documentation}` : ''}`;
 }
 
 function describeElementTool(
@@ -245,7 +313,10 @@ function describeElementTool(
     declaration = parentDeclaration.child(name);
     if (!declaration) {
       const children = [...parentDeclaration.contentModel.declarations.keys()];
-      return failure(`<${parent}> does not allow <${name}>. It allows: ${children.join(', ') || 'no elements'}.`);
+      const alike = children.length > childLimit ? similar(children, name) : [];
+      return failure(
+        `<${parent}> does not allow <${name}>. ${alike.length > 0 ? `Similar ones it allows: ${alike.join(', ')}` : `It allows: ${namesShown(children, childLimit) || 'no elements'}`}.`
+      );
     }
   } else {
     declaration = schema.root(name) ?? schema.anyDeclaration(name);
@@ -258,14 +329,16 @@ function describeElementTool(
     if (!attribute) {
       return failure(`<${declaration.name}> has no attribute '${attributeName}'. It has: ${[...declaration.attributes.keys()].join(', ') || 'none'}.`);
     }
-    return json({ element: declaration.name, ...kind, attribute: attributeOf(attribute, true) });
+    return json({ element: declaration.name, ...kind, attribute: attributeOf(attribute) });
   }
+  const children = limited([...declaration.contentModel.declarations.keys()], childLimit);
   return json({
     element: declaration.name,
     ...kind,
     ...(declaration.documentation ? { documentation: declaration.documentation } : {}),
-    attributes: [...declaration.attributes.values()].map((attribute) => attributeOf(attribute, false)),
-    children: [...declaration.contentModel.declarations.keys()],
+    attributes: [...declaration.attributes.values()].map(attributeLine),
+    children: children.shown,
+    ...(children.more ? { moreChildren: children.more } : {}),
     text: declaration.allowsText,
   });
 }
@@ -387,23 +460,35 @@ function findTool(workspace: Workspace, query: string, limit: number): CallToolR
     return failure(noGame);
   }
   const lines = new Lines(game);
-  const symbols = findSymbols(game.index, query, { limit, preferredFolders: workspace.extensionFolders });
+  // One more than asked for: an answer that is cut says so.
+  const symbols = findSymbols(game.index, query, { limit: limit + 1, preferredFolders: workspace.extensionFolders });
   const wanted = query.trim().toLowerCase();
   // The names that contain the query; those that only have its letters in order when there are none.
   const containing = symbols.filter((symbol) => (wanted.includes('.') ? symbol.qualified : symbol.name).toLowerCase().includes(wanted));
-  const found = containing.length > 0 ? containing : symbols.slice(0, 10);
+  const found = containing.length > 0 ? containing.slice(0, limit) : symbols.slice(0, Math.min(limit, 10));
   const names = found.map((symbol) => {
     const { file, line, character } = symbol.position;
-    const range = { start: { line, character }, end: { line, character: character + symbol.name.length } };
+    // The line of a script is its root element: the schema's location, nothing about the script.
+    const text = symbol.what === 'mdscript' || symbol.what === 'aiscript' ? undefined : lines.line(file, line);
     return {
       name: symbol.name,
       qualified: symbol.qualified,
       kind: symbol.what,
       in: symbol.container,
-      ...locationOf(pathToFileURL(file).toString(), range, lines, game),
+      file,
+      line: line + 1,
+      column: character + 1,
+      ...(text === undefined ? {} : { text }),
+      ...(isGameFile(file, game) ? { game: true } : {}),
     };
   });
-  return json(containing.length > 0 || found.length === 0 ? names : { note: `No name contains '${query}'; these have its letters in order.`, names });
+  let note: string | undefined;
+  if (containing.length > limit) {
+    note = `The first ${limit}, there are more: give more of the name, or a higher limit.`;
+  } else if (containing.length === 0) {
+    note = `No name contains '${query}'${found.length > 0 ? '; these have its letters in order' : ''}.`;
+  }
+  return json({ names, ...(note === undefined ? {} : { note }) });
 }
 
 /** The analysis of a file and the offset of a 1-based line and column in it, or the failure to report. */
@@ -416,12 +501,12 @@ function analysedAt(workspace: Workspace, file: string, line: number, column: nu
   } catch {
     return failure(`Not found: ${resolved}`);
   }
-  const document = TextDocument.create(pathToFileURL(resolved).toString(), 'xml', 0, text);
+  const analysis = workspace.analysisOf(resolved, text);
+  const document = analysis.document;
   if (line > document.lineCount) {
     return failure(`${resolved} has ${document.lineCount} lines.`);
   }
-  const offset = document.offsetAt({ line: line - 1, character: column - 1 });
-  return { analysis: analyzeDocument(document, workspace.context), offset };
+  return { analysis, offset: document.offsetAt({ line: line - 1, character: column - 1 }) };
 }
 
 function positionTool(workspace: Workspace, file: string, line: number, column: number, wanted: 'definition' | 'references'): CallToolResult {
@@ -455,7 +540,7 @@ function hoverTool(workspace: Workspace, file: string, line: number, column: num
   if ('content' in at) {
     return at;
   }
-  const found = hoverAt(at.analysis, at.offset, workspace.game, { language: workspace.options.language });
+  const found = hoverAt(at.analysis, at.offset, workspace.game, { language: workspace.options.language, limitLanguage: true });
   if (!found) {
     return json({ note: `Nothing at line ${line}, column ${column} has a description known here.` });
   }
@@ -465,73 +550,76 @@ function hoverTool(workspace: Workspace, file: string, line: number, column: num
 function textTool(
   workspace: Workspace,
   page: number | undefined,
-  id: number | undefined,
+  ids: number | readonly number[] | undefined,
   search: string | undefined,
   language: string | undefined,
   limit: number
 ): CallToolResult {
-  const texts = workspace.game?.texts;
+  const game = workspace.game;
+  const texts = game?.texts;
   if (!texts || texts.fileCount === 0) {
-    return failure(workspace.game ? 'The game files have no texts.' : noGame);
+    return failure(game ? 'The game files have no texts.' : noGame);
   }
-  const wantedLanguage = language ?? workspace.options.language;
-  const shown = (textPage: number, textId: number): Record<string, unknown> | undefined => {
+  if (language !== undefined && !/^\s*\d+\s*$/.test(language)) {
+    const known = [...texts.languageNames].map(([number, name]) => `${number} ${name}`);
+    return failure(`language is a number, not '${language}'${known.length > 0 ? `: ${known.join(', ')}` : ', 44 for English'}.`);
+  }
+  // As the text files name it: 049 is 49.
+  const wantedLanguage = language === undefined ? workspace.options.language : String(Number(language));
+  // Of the game's files only the server's language and English are read before one is asked for.
+  texts.readLanguage(wantedLanguage);
+  /** A text in a list: as shown, its language when it is another than asked, and the extension it is from. */
+  const listed = (textPage: number, textId: number, longest = Infinity): Record<string, unknown> => {
     const picked = texts.pick(textPage, textId, wantedLanguage);
+    return picked
+      ? {
+          id: textId,
+          text: shortened(texts.display(picked.text, picked.language), longest),
+          ...(picked.language === wantedLanguage ? {} : { language: picked.language }),
+          ...(isGameFile(picked.file, game) ? {} : { extension: path.basename(path.dirname(path.dirname(picked.file))) }),
+        }
+      : { id: textId, missing: true };
+  };
+  const textPage = page === undefined ? undefined : texts.page(page);
+  if (page !== undefined && !textPage) {
+    return failure(`No text page ${page}.`);
+  }
+  if (search !== undefined) {
+    if (ids !== undefined) {
+      return failure('Give id or search, not both.');
+    }
+    const words = search.split(/\s+/).filter((word) => word !== '');
+    const { shown, more } = limited(texts.search(words, wantedLanguage, page), limit);
+    return json({ texts: shown.map((found) => ({ page: found.page, ...listed(found.page, found.id, foundTextLimit) })), ...(more ? { more } : {}) });
+  }
+  if (page === undefined || !textPage) {
+    return failure('Give page and id, page alone for its texts, or search.');
+  }
+  if (typeof ids === 'number') {
+    const picked = texts.pick(page, ids, wantedLanguage);
     if (!picked) {
-      return undefined;
+      return failure(missingTextMessage(texts, page, ids) ?? `No text {${page}, ${ids}}.`);
     }
     const display = texts.display(picked.text, picked.language);
-    return {
-      page: textPage,
-      id: textId,
+    return json({
+      page,
+      id: ids,
       language: picked.language,
       text: display,
       ...(display === picked.text ? {} : { written: picked.text }),
       file: picked.file,
       line: picked.line + 1,
-    };
-  };
-  if (search !== undefined) {
-    const words = search
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((word) => word !== '');
-    const matches: Record<string, unknown>[] = [];
-    let total = 0;
-    for (const textPage of texts.pages()) {
-      for (const textId of texts.ids(textPage.id)) {
-        const picked = texts.pick(textPage.id, textId, wantedLanguage);
-        const display = picked ? texts.display(picked.text, picked.language).toLowerCase() : '';
-        if (words.length > 0 && words.every((word) => display.includes(word))) {
-          total++;
-          if (matches.length < limit) {
-            matches.push(shown(textPage.id, textId) ?? {});
-          }
-        }
-      }
-    }
-    return json({ texts: matches, ...(total > matches.length ? { more: total - matches.length } : {}) });
+      pageTitle: textPage.title,
+      // The game has each of its texts in every language; an extension may lack some.
+      ...(isGameFile(picked.file, game) ? {} : { languages: texts.languagesOf(page, ids, wantedLanguage) }),
+    });
   }
-  if (page === undefined) {
-    return failure('Give page and id, page alone for its texts, or search.');
-  }
-  if (id !== undefined) {
-    const text = shown(page, id);
-    if (!text) {
-      return failure(missingTextMessage(texts, page, id) ?? `No text {${page}, ${id}}.`);
-    }
-    return json({ ...text, pageTitle: texts.page(page)?.title, languages: texts.languagesOf(page, id, wantedLanguage) });
-  }
-  const textPage = texts.page(page);
-  if (!textPage) {
-    return failure(`No text page ${page}.`);
-  }
-  const ids = texts.ids(page);
+  const { shown, more } = ids === undefined ? limited(texts.ids(page), limit) : { shown: ids };
   return json({
     page,
     ...(textPage.title ? { title: textPage.title } : {}),
-    texts: ids.slice(0, limit).map((textId) => shown(page, textId) ?? { page, id: textId }),
-    ...(ids.length > limit ? { more: ids.length - limit } : {}),
+    texts: shown.map((textId) => listed(page, textId)),
+    ...(more ? { more } : {}),
   });
 }
 
@@ -571,31 +659,58 @@ function argumentsShown(args: Record<string, unknown>): string {
 const scriptKind = z.enum(['md', 'aiscripts']).describe('md for Mission Director scripts, aiscripts for AI scripts.');
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 
+/** `schema: md` is a script's schema, `schema: libraries.xsd` one of library files. */
+function schemaArgument(value: unknown): [name: string, value: unknown] {
+  const name = typeof value === 'string' ? value.trim().replace(/\.xsd$/i, '') : value;
+  return [name === 'md' || name === 'aiscripts' ? 'script' : 'library', name];
+}
+
 /** The server with its tools; every call first reads what changed in the extensions. */
 export function createServer(workspace: Workspace, version?: string): McpServer {
   const server = new McpServer({ name: 'x4-script-mcp', title: 'X4CodeSense', version: version ?? '0.0.0', icons: [serverIcon] }, { instructions });
+  const calls = new Map<string, (given: Record<string, unknown>) => Promise<CallToolResult>>();
   /**
-   * Runs a tool on a current workspace; an error is reported to the agent, not thrown. Each call is logged
-   * on standard error, which clients show as the server's log: what agents ask, and how it went.
+   * Offers a tool. A call runs on a current workspace, once its arguments are understood; an error is
+   * reported to the agent, not thrown. Each call is logged on standard error, which clients show as the
+   * server's log: what agents ask, and how it went.
    */
-  const answer = async (tool: string, args: Record<string, unknown>, body: () => CallToolResult): Promise<CallToolResult> => {
-    // What the watchers have to report is taken first: a file written just before the call.
-    await new Promise((resolve) => setTimeout(resolve, watcherDelay));
-    const started = performance.now();
-    let result: CallToolResult;
-    try {
-      workspace.current();
-      result = body();
-    } catch (error) {
-      result = failure(`Failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
-    }
-    const size = result.content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : 0), 0);
-    const outcome = result.isError ? `error: ${result.content[0]?.type === 'text' ? result.content[0].text.split('\n')[0] : ''}` : `${size} characters`;
-    console.error(`x4-script-mcp: ${tool} ${argumentsShown(args)} in ${Math.round(performance.now() - started)} ms: ${outcome}`);
-    return result;
+  const offer = <Shape extends z.ZodRawShape>(
+    name: string,
+    {
+      title,
+      description,
+      inputSchema,
+      aliases,
+      hint,
+    }: { title: string; description: string; inputSchema: Shape; aliases?: ToolArguments['aliases']; hint?: string },
+    body: (args: z.output<z.ZodObject<Shape>>) => CallToolResult
+  ): void => {
+    const call = async (given: Record<string, unknown>): Promise<CallToolResult> => {
+      const started = performance.now();
+      const read = readArguments(name, { shape: inputSchema, ...(aliases ? { aliases } : {}), ...(hint ? { hint } : {}) }, given);
+      let result: CallToolResult;
+      if ('problem' in read) {
+        result = failure(read.problem);
+      } else {
+        // What the watchers have to report is taken first: a file written just before the call.
+        await new Promise((resolve) => setTimeout(resolve, watcherDelay));
+        try {
+          workspace.current();
+          result = body(read.args as z.output<z.ZodObject<Shape>>);
+        } catch (error) {
+          result = failure(`Failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+        }
+      }
+      const size = result.content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : 0), 0);
+      const outcome = result.isError ? `error: ${result.content[0]?.type === 'text' ? result.content[0].text.split('\n')[0] : ''}` : `${size} characters`;
+      console.error(`x4-script-mcp: ${name} ${argumentsShown(given)} in ${Math.round(performance.now() - started)} ms: ${outcome}`);
+      return result;
+    };
+    calls.set(name, call);
+    server.registerTool(name, { title, description, inputSchema: inputSchema as z.ZodRawShape, annotations: readOnly }, call);
   };
 
-  server.registerTool(
+  offer(
     'check',
     {
       title: 'Check scripts',
@@ -611,17 +726,17 @@ export function createServer(workspace: Workspace, version?: string): McpServer 
         text: z.string().optional().describe('The text to check instead of what is on disk, for one file in paths: what you are about to write there.'),
         severity: z.enum(severities).optional().describe('The least severe finding to report: error, warning, info or hint (the default, all).'),
       },
-      annotations: readOnly,
+      aliases: { path: 'paths', file: 'paths', files: 'paths' },
     },
-    (args) => answer('check', args, () => checkTool(workspace, args.paths, args.text, args.severity ?? 'hint'))
+    (args) => checkTool(workspace, args.paths, args.text, args.severity ?? 'hint')
   );
 
-  server.registerTool(
+  offer(
     'describe_element',
     {
       title: 'Describe an element',
       description:
-        'An element of the Mission Director or AI script schema, from the game’s md.xsd or aiscripts.xsd, or of a library file’s schema (libraries.xsd for jobs.xml, unlocks.xsd, …): its documentation, its attributes (type, required, default, allowed values, whether the value is an expression) and the child elements it allows. Use it before writing an element or attribute you are not sure of, instead of searching md.xsd, aiscripts.xsd or common.xsd: it follows their types, groups and includes.',
+        'An element of the Mission Director or AI script schema, from the game’s md.xsd or aiscripts.xsd, or of a library file’s schema (libraries.xsd for jobs.xml, unlocks.xsd, …): its documentation, its attributes, a line each (type, required, expression for a value that is one unless the type’s name says so, default, allowed values - documentation), and the child elements it allows, the first 60; for one of the others, ask with parent. Use it before writing an element or attribute you are not sure of, instead of searching md.xsd, aiscripts.xsd or common.xsd: it follows their types, groups and includes.',
       inputSchema: {
         name: z.string().describe('The element name: set_value, find_ship, create_order, cue.'),
         script: scriptKind.optional().describe('md for Mission Director scripts, aiscripts for AI scripts; or give library instead.'),
@@ -631,18 +746,23 @@ export function createServer(workspace: Workspace, version?: string): McpServer 
           .describe(
             'Instead of script, the schema a library file names in xsi:noNamespaceSchemaLocation, by its file name: libraries (jobs.xml, ships.xml, …), unlocks, factions.'
           ),
-        parent: z.string().optional().describe('The parent element, for an element declared differently in different places, such as param or actions.'),
+        parent: z
+          .string()
+          .optional()
+          .describe(
+            'The parent element, for an element declared differently in different places, such as param or actions, or to know whether it allows the element.'
+          ),
         attribute: z
           .string()
           .optional()
           .describe('One attribute in full: every allowed value with its documentation. Without it, every attribute with the first values by name.'),
       },
-      annotations: readOnly,
+      aliases: { element: 'name', schema: schemaArgument },
     },
-    (args) => answer('describe_element', args, () => describeElementTool(workspace, args.name, args.script, args.library, args.parent, args.attribute))
+    (args) => describeElementTool(workspace, args.name, args.script, args.library, args.parent, args.attribute)
   );
 
-  server.registerTool(
+  offer(
     'expression_type',
     {
       title: 'Type of an expression',
@@ -659,12 +779,12 @@ export function createServer(workspace: Workspace, version?: string): McpServer 
             'Only the properties of the result whose names contain this text, with their descriptions, also those of the types derived from it. Without it, its own and inherited properties as name → type.'
           ),
       },
-      annotations: readOnly,
+      aliases: { type: 'datatype' },
     },
-    (args) => answer('expression_type', args, () => expressionTypeTool(workspace, args.expression, args.datatype, args.script ?? 'md', args.filter))
+    (args) => expressionTypeTool(workspace, args.expression, args.datatype, args.script ?? 'md', args.filter)
   );
 
-  server.registerTool(
+  offer(
     'find',
     {
       title: 'Find scripts and cues',
@@ -672,11 +792,11 @@ export function createServer(workspace: Workspace, version?: string): McpServer 
         'Mission Director scripts, AI scripts, cues, libraries and interrupt library items (actions, handlers, conditions) of the game, its DLCs and the extensions, by name: whole names first, then those starting with the query, then those containing it; the extensions’ before the game’s among equals. A query with a dot matches qualified names: md.Setup.Start. When no name contains the query, a few that have its letters in order. Use it instead of searching the files for a cue or script name.',
       inputSchema: {
         query: z.string().describe('A name or part of one.'),
-        limit: z.number().int().min(1).max(500).optional().describe('The most names to return; 50 by default.'),
+        limit: z.number().int().min(1).max(500).optional().describe('The most names to return; 25 by default.'),
       },
-      annotations: readOnly,
+      aliases: { name: 'query', search: 'query' },
     },
-    (args) => answer('find', args, () => findTool(workspace, args.query, args.limit ?? 50))
+    (args) => findTool(workspace, args.query, args.limit ?? 25)
   );
 
   const position = {
@@ -684,67 +804,73 @@ export function createServer(workspace: Workspace, version?: string): McpServer 
     line: z.number().int().min(1).describe('The line, from 1.'),
     column: z.number().int().min(1).describe('The column, from 1.'),
   };
-  server.registerTool(
+  const placeArguments = { inputSchema: position, aliases: { path: 'file' }, hint: 'For a name, find gives its file, line and column.' };
+  offer(
     'definition',
     {
       title: 'Go to definition',
       description:
         'Where what is named at a place of a script is defined, as the editor’s go to definition finds it: a cue, script, library, label, variable, order, text, element or attribute of the schema, property of scriptproperties.xml. Each place with its line of text.',
-      inputSchema: position,
-      annotations: readOnly,
+      ...placeArguments,
     },
-    (args) => answer('definition', args, () => positionTool(workspace, args.file, args.line, args.column, 'definition'))
+    (args) => positionTool(workspace, args.file, args.line, args.column, 'definition')
   );
-  server.registerTool(
+  offer(
     'references',
     {
       title: 'Find references',
       description:
         'Every place that names what is named at a place of a script, in the game, its DLCs and the extensions, as the editor finds them: who signals a cue, includes a library, runs a script. Each place with its line of text. Use it instead of searching the files for a name.',
-      inputSchema: position,
-      annotations: readOnly,
+      ...placeArguments,
     },
-    (args) => answer('references', args, () => positionTool(workspace, args.file, args.line, args.column, 'references'))
+    (args) => positionTool(workspace, args.file, args.line, args.column, 'references')
   );
-  server.registerTool(
+  offer(
     'hover',
     {
       title: 'Describe a place',
       description:
         'What the editor’s hover shows for a place of a script or patch: an element or attribute with its documentation from the schema, a step of a property chain with its type and description from scriptproperties.xml, a variable with its type and where the type comes from, a cue or script with where it is defined, a {page, id} text as the game shows it. Use it to understand a line of an existing script, the game’s included, instead of looking each part up in the schemas, scriptproperties.xml or the t folders.',
-      inputSchema: position,
-      annotations: readOnly,
+      ...placeArguments,
     },
-    (args) => answer('hover', args, () => hoverTool(workspace, args.file, args.line, args.column))
+    (args) => hoverTool(workspace, args.file, args.line, args.column)
   );
 
-  server.registerTool(
+  offer(
     'text',
     {
       title: 'Look up texts',
       description:
-        'Texts of the game and the extensions, as the game shows them, references resolved: {page, id} in a language; the texts of a page; or the texts that contain some words. Use it instead of searching the t folders: for what a {page, id} says, or to find an existing text to reuse.',
+        'Texts of the game and the extensions, as the game shows them, references resolved: {page, id} in a language, with its file and how it is written; several of a page, or all; or the texts that contain some words, long ones shortened. In lists, extension names the extension a text is from. Use it instead of searching the t folders: for what a {page, id} says, or to find an existing text to reuse.',
       inputSchema: {
         page: z.number().int().optional().describe('The page id.'),
-        id: z.number().int().optional().describe('The text id on the page; without it, the texts of the page.'),
-        search: z.string().optional().describe('Instead of page and id: words that must all be in the text, without regard to case.'),
+        id: z
+          .union([z.number().int(), z.array(z.number().int()).min(1).max(500)], { error: 'a text id or a list of them' })
+          .optional()
+          .describe('The text id on the page, or a list of them; without it, the texts of the page.'),
+        search: z.string().optional().describe('Instead of id: words that must all be in the text, without regard to case; on the page only, when given.'),
         language: z.string().optional().describe('The language number, 44 for English; by default the one the server was started with.'),
         limit: z.number().int().min(1).max(500).optional().describe('The most texts to return for a page or a search; 20 by default.'),
       },
-      annotations: readOnly,
+      aliases: { ids: 'id', query: 'search' },
     },
-    (args) => answer('text', args, () => textTool(workspace, args.page, args.id, args.search, args.language, args.limit ?? 20))
+    (args) => textTool(workspace, args.page, args.id, args.search, args.language, args.limit ?? 20)
   );
 
-  server.registerTool(
+  offer(
     'status',
     {
       title: 'Status',
       description: 'What the server read: the game folder, the extension folders, how many scripts and texts, and the problems met reading them.',
-      annotations: readOnly,
+      inputSchema: {},
     },
-    () => answer('status', {}, () => statusTool(workspace, version))
+    () => statusTool(workspace, version)
   );
 
+  // In place of the SDK's handler, which drops the arguments a tool does not have before the tool sees them.
+  server.server.setRequestHandler(CallToolRequestSchema, (request) => {
+    const call = calls.get(request.params.name);
+    return call ? call(request.params.arguments ?? {}) : failure(`No tool '${request.params.name}'. The tools: ${[...calls.keys()].join(', ')}.`);
+  });
   return server;
 }

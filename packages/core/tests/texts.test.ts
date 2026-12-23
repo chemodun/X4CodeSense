@@ -49,6 +49,62 @@ describe('text files', () => {
     expect(loadTexts(path.join(unpacked, 'nowhere')).fileCount).toBe(0);
   });
 
+  it('leaves the other languages of the game until one is asked for, and reads all of an extension', () => {
+    const some = loadTexts(unpacked, { extensionFolders: [extensions], gameLanguages: new Set(['44']) });
+    const german = path.join(unpacked, 't', '0001-l049.xml');
+    expect(some.fileCount).toBe(texts.fileCount - 1);
+    expect(some.hasFile(german)).toBe(false);
+    expect(some.fileKeys()).not.toContain(path.resolve(german).toLowerCase());
+    expect(some.languagesOf(1001, 1)).toEqual(['44']);
+    expect(some.languagesOf(90001, 3)).toEqual(['*']);
+    const version = some.version;
+    expect(some.readLanguage('49')).toBe(true);
+    expect(some.version).toBeGreaterThan(version);
+    expect(some.fileKeys()).toEqual(texts.fileKeys());
+    expect(some.pick(1001, 1, '49')?.text).toBe('Hülle');
+    expect([some.readLanguage('49'), some.readLanguage('33')]).toEqual([false, false]);
+  });
+
+  it('puts a language read later where its files lie: an extension still wins over the game', () => {
+    const database = new TextDatabase();
+    database.leaveFile('/game/t/0001-l049.xml', '49', () => '<language><page id="1"><t id="1">Spiel</t><t id="2">Nur hier</t></page></language>');
+    database.setFile('/mod/t/0001-l049.xml', '<diff><replace sel="/language/page[@id=\'1\']/t[@id=\'1\']"><t id="1">Mod</t></replace></diff>');
+    expect(database.has(1, 2)).toBe(false);
+    database.readLanguage('49');
+    expect(database.texts(1, 1).map((text) => text.text)).toEqual(['Mod']);
+    expect(database.pick(1, 2, '49')?.text).toBe('Nur hier');
+  });
+
+  it('leaves out for good a file that cannot be read when it is asked for', () => {
+    const database = new TextDatabase();
+    database.leaveFile('/game/t/0001-l049.xml', '49', () => {
+      throw new Error('gone');
+    });
+    expect(database.readLanguage('49')).toBe(true);
+    expect([database.fileCount, database.readLanguage('49')]).toEqual([0, false]);
+  });
+
+  it('takes the texts of the game from an earlier load, and reads the extensions again', () => {
+    const before = loadTexts(unpacked, { extensionFolders: [extensions], gameLanguages: new Set(['44']) });
+    before.readLanguage('49');
+    const again = loadTexts(unpacked, { extensionFolders: [extensions], gameLanguages: new Set(['44']), previousTexts: before });
+    expect(again.fileKeys()).toEqual(before.fileKeys());
+    expect(again.pick(1001, 1, '49')).toBe(before.pick(1001, 1, '49'));
+    expect(again.pick(90001, 1, '44')).toEqual(before.pick(90001, 1, '44'));
+    expect(again.pick(90001, 1, '44')).not.toBe(before.pick(90001, 1, '44'));
+  });
+
+  it('searches the texts as shown, all words in any case, on one page when given', () => {
+    const database = loadTexts(unpacked);
+    expect(database.search(['HULL', 'and'], '44')).toContainEqual({ page: 1001, id: 4 });
+    expect(database.search(['hülle'], '49')).toContainEqual({ page: 1001, id: 1 });
+    expect(database.search(['hull'], '44', 2000)).toEqual([]);
+    expect(database.search([], '44')).toEqual([]);
+    // Kept for the next search, until a file changes.
+    database.setFile('/mod/t/0001-l044.xml', '<language><page id="77"><t id="1">Our own hull</t></page></language>');
+    expect(database.search(['own', 'hull'], '44')).toEqual([{ page: 77, id: 1 }]);
+  });
+
   it('picks the preferred language, then every-language texts, then English', () => {
     expect(texts.pick(1001, 1, '49')?.text).toBe('Hülle');
     expect(texts.pick(1001, 3, '49')?.text).toBe('(Storage)None');
